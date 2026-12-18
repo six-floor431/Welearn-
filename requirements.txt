@@ -1,0 +1,2 @@
+PySide6-Essentials>=6.7.0
+tls-client>=1.0.1
