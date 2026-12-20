@@ -544,8 +544,10 @@ class AppSettings:
     last_accuracy_param: str = "85,98"
     last_time_param: str = "45,95"
     behavior: HumanBehaviorConfig = field(default_factory=lambda: HumanBehaviorConfig.from_preset("steady"))
+    ai_assistant: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
+        safe_ai = {k: v for k, v in (self.ai_assistant or {}).items() if k != "api_key"}
         return {
             "remember_username": self.remember_username,
             "last_username": self.last_username if self.remember_username else "",
@@ -553,6 +555,7 @@ class AppSettings:
             "last_accuracy_param": self.last_accuracy_param,
             "last_time_param": self.last_time_param,
             "behavior": self.behavior.to_dict(),
+            "ai_assistant": safe_ai,
         }
 
     @classmethod
@@ -565,6 +568,8 @@ class AppSettings:
         mode = data.get("last_mode", "accuracy")
         if mode not in ("accuracy", "time", "combo"):
             mode = "accuracy"
+        ai_raw = data.get("ai_assistant")
+        safe_ai = {k: v for k, v in ai_raw.items() if k != "api_key"} if isinstance(ai_raw, dict) else {}
         return cls(
             remember_username=bool(data.get("remember_username", True)),
             last_username=str(data.get("last_username", "")),
@@ -572,6 +577,7 @@ class AppSettings:
             last_accuracy_param=str(data.get("last_accuracy_param", "85,98")),
             last_time_param=str(data.get("last_time_param", "45,95")),
             behavior=beh,
+            ai_assistant=safe_ai,
         )
 
 

@@ -1,28 +1,33 @@
-"""内置矢量 SVG 图标集与应用图标生成器(零外部资源依赖，高 DPI 无损渲染)。"""
+"""应用图标与内置矢量 SVG 图标集(优先加载全新高清应用图标，兼容源码运行与单文件 EXE 打包)。"""
 from __future__ import annotations
 
+import struct
+import sys
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 
-from PySide6.QtCore import QByteArray, QSize, Qt
-from PySide6.QtGui import QIcon, QPainter, QPixmap
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt
+from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
+# 兜底矢量 Logo(与全新高清图标视觉一致: 深蓝极光渐变书页 + 对勾 + 翡翠星芒)
 APP_LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
   <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#2563EB"/>
-      <stop offset="100%" stop-color="#0EA5E9"/>
+    <linearGradient id="bg" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1E1B4B"/>
+      <stop offset="52%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
     </linearGradient>
-    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+    <linearGradient id="page" x1="0%" y1="0%" x2="0%" y2="100%">
       <stop offset="0%" stop-color="#FFFFFF"/>
       <stop offset="100%" stop-color="#DBEAFE"/>
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
-  <path d="M30 42 L44 86 L58 54 L72 86 L86 42" fill="none" stroke="url(#accent)" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="96" cy="40" r="7" fill="#34D399"/>
-  <path d="M88 78 Q96 70 104 78" fill="none" stroke="#93C5FD" stroke-width="5" stroke-linecap="round"/>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)"/>
+  <path d="M28 42 C28 38 32 36 37 37 L61 45 L61 88 L35 81 C30 80 28 77 28 73 Z" fill="url(#page)" opacity="0.96"/>
+  <path d="M100 48 L100 73 C100 77 98 80 93 81 L67 88 L67 60" fill="none" stroke="#BFDBFE" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M51 64 L66 82 L101 44" fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M92 26 L94.5 32.5 L101 35 L94.5 37.5 L92 44 L89.5 37.5 L83 35 L89.5 32.5 Z" fill="#34D399"/>
 </svg>"""
 
 ICONS_SVG: Dict[str, str] = {
@@ -32,6 +37,11 @@ ICONS_SVG: Dict[str, str] = {
       <rect x="3" y="14" width="7" height="7" rx="1.5"/>
       <rect x="14" y="14" width="7" height="7" rx="1.5"/>
     </svg>""",
+    "homework": """<svg viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/>
+      <rect x="9" y="3" width="6" height="4" rx="1"/>
+      <path d="M9 14l2 2 4-4"/>
+    </svg>""",
     "shield": """<svg viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
       <path d="M9 12l2 2 4-4"/>
@@ -39,6 +49,16 @@ ICONS_SVG: Dict[str, str] = {
     "history": """<svg viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <circle cx="12" cy="12" r="9"/>
       <polyline points="12 7 12 12 15.5 14"/>
+    </svg>""",
+    "external_link": """<svg viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+      <polyline points="15 3 21 3 21 9"/>
+      <line x1="10" y1="14" x2="21" y2="3"/>
+    </svg>""",
+    "repo": """<svg viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="10"/>
+      <line x1="2" y1="12" x2="22" y2="12"/>
+      <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
     </svg>""",
     "play": """<svg viewBox="0 0 24 24" fill="{color}" stroke="{color}" stroke-width="1.5" stroke-linejoin="round">
       <polygon points="6 4 20 12 6 20 6 4"/>
@@ -103,6 +123,19 @@ ICONS_SVG: Dict[str, str] = {
 }
 
 
+def _find_asset(filename: str) -> Optional[Path]:
+    """定位内置静态资源文件(兼容 PyInstaller 解包目录与本地源码目录)。"""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / filename)
+    candidates.append(Path(__file__).resolve().parent.parent / "assets" / filename)
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
 def render_svg_pixmap(svg_text: str, size: int = 24) -> QPixmap:
     pixmap = QPixmap(QSize(size, size))
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -121,10 +154,40 @@ def svg_icon(name: str, color: str = "#64748B", size: int = 18) -> QIcon:
 
 
 def app_logo_pixmap(size: int = 40) -> QPixmap:
+    png_path = _find_asset("app_icon.png")
+    if png_path is not None:
+        pm = QPixmap(str(png_path))
+        if not pm.isNull():
+            return pm.scaled(
+                size,
+                size,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
     return render_svg_pixmap(APP_LOGO_SVG, size=size)
 
 
 def app_icon() -> QIcon:
+    ico_path = _find_asset("app_icon.ico")
+    if ico_path is not None:
+        ic = QIcon(str(ico_path))
+        if not ic.isNull():
+            return ic
+    png_path = _find_asset("app_icon.png")
+    if png_path is not None:
+        src = QPixmap(str(png_path))
+        if not src.isNull():
+            icon = QIcon()
+            for sz in (16, 24, 32, 48, 64, 128, 256):
+                icon.addPixmap(
+                    src.scaled(
+                        sz,
+                        sz,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+            return icon
     icon = QIcon()
     for sz in (16, 24, 32, 48, 64, 128):
         icon.addPixmap(render_svg_pixmap(APP_LOGO_SVG, size=sz))
@@ -132,24 +195,31 @@ def app_icon() -> QIcon:
 
 
 def export_app_ico(output_path: Path) -> Path:
-    """将内置矢量 Logo 导出为多尺寸 Windows .ico 文件，供打包 EXE 使用。"""
+    """将应用高清图标导出为多尺寸 Windows .ico 文件，供打包 EXE 使用。"""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    # 导出 256px 高清 PNG 并通过 QImage / Qt 直接存为 ICO (若不支持则写入原生 ICO 容器)
-    pm = render_svg_pixmap(APP_LOGO_SVG, size=256)
-    img = pm.toImage()
-    if img.save(str(output_path), "ICO"):
+    prebuilt_ico = _find_asset("app_icon.ico")
+    if prebuilt_ico is not None and prebuilt_ico.resolve() != output_path.resolve():
+        output_path.write_bytes(prebuilt_ico.read_bytes())
         return output_path
 
-    # 手工封装标准 PNG-in-ICO(Windows Vista+ 原生支持，零 Pillow 依赖)
-    from PySide6.QtCore import QBuffer, QIODevice
-    import struct
+    png_path = _find_asset("app_icon.png")
+    src_img = QImage(str(png_path)) if png_path is not None else QImage()
 
-    sizes = [16, 32, 48, 64, 128, 256]
+    sizes = [16, 24, 32, 48, 64, 128, 256]
     images_bytes = []
     for sz in sizes:
         buf = QBuffer()
         buf.open(QIODevice.OpenModeFlag.WriteOnly)
-        render_svg_pixmap(APP_LOGO_SVG, size=sz).save(buf, "PNG")
+        if not src_img.isNull():
+            scaled = src_img.scaled(
+                sz,
+                sz,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            scaled.save(buf, "PNG")
+        else:
+            render_svg_pixmap(APP_LOGO_SVG, size=sz).save(buf, "PNG")
         images_bytes.append((sz, bytes(buf.data())))
 
     header = struct.pack("<HHH", 0, 1, len(images_bytes))

@@ -16,17 +16,19 @@ class FakeResponse:
 
 class FakeSession:
     def __init__(self):
-        self.requests = []   # [(method, url, data), ...]
-        self.routes = {}     # {url_prefix: FakeResponse 或 callable(url, data) -> FakeResponse}
+        self.requests = []          # [(method, url, data), ...]
+        self.request_details = []   # [(method, url, data, kwargs), ...]
+        self.routes = {}            # {url_prefix: FakeResponse 或 callable(url, data) -> FakeResponse}
 
     def get(self, url, **kwargs):
-        return self._handle("GET", url, None)
+        return self._handle("GET", url, None, kwargs)
 
     def post(self, url, data=None, **kwargs):
-        return self._handle("POST", url, data)
+        return self._handle("POST", url, data, kwargs)
 
-    def _handle(self, method, url, data):
+    def _handle(self, method, url, data, kwargs):
         self.requests.append((method, url, data))
+        self.request_details.append((method, url, data, dict(kwargs)))
         for prefix, resp in self.routes.items():
             if url.startswith(prefix):
                 return resp(url, data) if callable(resp) else resp

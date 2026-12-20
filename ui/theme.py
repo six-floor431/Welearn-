@@ -58,6 +58,39 @@ QFrame#SidebarCard {
     border-radius: 10px;
 }
 
+QPushButton#SidebarLinkBtn {
+    text-align: left;
+    padding: 8px 10px;
+    border-radius: 9px;
+    border: 1px solid #26354D;
+    background-color: #131E31;
+    color: #93C5FD;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QPushButton#SidebarLinkBtn:hover {
+    background-color: #1E2E4A;
+    border-color: #3B82F6;
+    color: #DBEAFE;
+}
+
+QPushButton#TopLinkBtn {
+    background-color: #F8FAFC;
+    color: #334155;
+    border: 1px solid #E2E8F0;
+    border-radius: 8px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QPushButton#TopLinkBtn:hover {
+    background-color: #EFF6FF;
+    color: #1D4ED8;
+    border-color: #93C5FD;
+}
+
 QLabel#SidebarMuted {
     color: #94A3B8;
     font-size: 11.5px;
@@ -97,6 +130,23 @@ QFrame#SubCard {
     background-color: #F8FAFC;
     border: 1px solid #E2E8F0;
     border-radius: 10px;
+}
+
+QFrame#NoticeCard {
+    background-color: #FFFBEB;
+    border: 1px solid #FDE68A;
+    border-radius: 8px;
+}
+
+QLabel#NoticeTitle {
+    color: #92400E;
+    font-size: 11.5px;
+    font-weight: 700;
+}
+
+QLabel#NoticeText {
+    color: #78350F;
+    font-size: 11px;
 }
 
 QFrame#DarkConsoleCard {

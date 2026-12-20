@@ -25,11 +25,16 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed" }
     }
 
-    Write-Host "[1/3] Generating desktop application icon..."
-    & $Python (Join-Path $root "scripts\make_icon.py")
-    if ($LASTEXITCODE -ne 0) { throw "Icon generation failed. Ensure PySide6-Essentials is installed." }
-
-    $iconPath = Join-Path $root "build\app_icon.ico"
+    Write-Host "[1/3] Preparing desktop application icon..."
+    $prebuiltIco = Join-Path $root "assets\app_icon.ico"
+    if (Test-Path $prebuiltIco) {
+        $iconPath = $prebuiltIco
+        Write-Host "Using prebuilt icon: $iconPath"
+    } else {
+        & $Python (Join-Path $root "scripts\make_icon.py")
+        if ($LASTEXITCODE -ne 0) { throw "Icon generation failed. Ensure PySide6-Essentials is installed." }
+        $iconPath = Join-Path $root "build\app_icon.ico"
+    }
 
     Write-Host "[2/3] Locating tls_client native binary..."
     $tlsDll = & $Python -c "import pathlib, tls_client; dlls = list(pathlib.Path(tls_client.__file__).parent.rglob('*.dll')); print(dlls[0] if dlls else '')"
@@ -43,6 +48,12 @@ try {
     $appName = (& $Python -c "import sys; sys.stdout.reconfigure(encoding='utf-8'); from version import APP_NAME; print(APP_NAME)").Trim()
     if (-not $appName) { throw "Failed to resolve APP_NAME from version.py" }
 
+    $extraArgs = @()
+    $assetsDir = Join-Path $root "assets"
+    if (Test-Path $assetsDir) {
+        $extraArgs += @("--add-data", "$assetsDir;assets")
+    }
+
     Write-Host "[3/3] Packaging windowed EXE ($appName.exe)..."
     & $Python -m PyInstaller `
         --noconfirm --clean `
@@ -50,6 +61,7 @@ try {
         --name $appName `
         --icon $iconPath `
         --add-binary "$tlsDll;tls_client/dependencies" `
+        @extraArgs `
         --exclude-module tkinter `
         --exclude-module unittest `
         --exclude-module pytest `

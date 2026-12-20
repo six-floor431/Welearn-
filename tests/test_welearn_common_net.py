@@ -92,6 +92,21 @@ class TestGetCourseIds:
             text='var x = {"uid":12345,"name":"n"}; var y = {"classid":"C678"};')
         assert welearn_common.get_course_ids(fake, "99") == ("12345", "C678")
 
+    def test_extracts_uid_and_classid_from_tasklist_fallback(self):
+        fake = FakeSession()
+        fake.routes["https://welearn.sflep.com/student/course_info.aspx"] = FakeResponse(
+            text="<script>var u='/ajax/task.aspx?action=gettasklist&cid=99&classid=22&uid=33';</script>"
+        )
+        assert welearn_common.get_course_ids(fake, "99") == ("33", "22")
+
+    def test_detects_expired_session_html(self):
+        fake = FakeSession()
+        fake.routes["https://welearn.sflep.com/student/course_info.aspx"] = FakeResponse(
+            text="<script>top.location.href='/user/prelogin.aspx';</script>"
+        )
+        with pytest.raises(WelearnError, match="登录会话已过期"):
+            welearn_common.get_course_ids(fake, "99")
+
 
 class TestFetchUnits:
     def test_returns_info_list(self):

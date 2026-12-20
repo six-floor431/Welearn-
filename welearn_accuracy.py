@@ -25,15 +25,17 @@ def build_sco_payload(
     session_seconds: int = 0,
     total_seconds: int = 0,
     sync_time: bool = True,
+    interactions: Optional[List[dict]] = None,
+    interaction_info: str = "",
 ) -> str:
-    """构造完成度提交报文; 开启拟人同步时填入真实停留秒数并让 raw 分数与 scaled 保持一致。"""
+    """构造完成度提交报文; 开启拟人同步时填入真实停留秒数、raw 分数及可选的真实答题交互明细。"""
     raw_score = str(crate) if sync_time else "100"
     ses_str = str(max(0, int(session_seconds))) if sync_time else "0"
     tot_str = str(max(0, int(total_seconds))) if sync_time else "0"
     payload = {
         "cmi": {
             "completion_status": "completed",
-            "interactions": [],
+            "interactions": list(interactions) if interactions else [],
             "launch_data": "",
             "progress_measure": "1",
             "score": {"scaled": str(crate), "raw": raw_score},
@@ -57,7 +59,7 @@ def build_sco_payload(
             "submit_time": "",
         },
     }
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "[INTERACTIONINFO]"
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "[INTERACTIONINFO]" + (interaction_info or "")
 
 
 def _default_log(msg: str) -> None:

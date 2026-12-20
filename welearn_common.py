@@ -3,16 +3,38 @@ from __future__ import annotations
 
 import base64
 import email.utils
+import html as html_lib
+import random
 import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 import tls_client
 
 AJAX_BASE = "https://welearn.sflep.com"
+AJAX_SCO_URL = "https://welearn.sflep.com/Ajax/SCO.aspx"
+TASK_LIST_URL = "https://welearn.sflep.com/ajax/task.aspx"
+TASK_SCO_URL = "https://welearn.sflep.com/student/TaskSco.aspx"
+TASK_WRITING_URL = "https://welearn.sflep.com/student/TaskWriting.aspx"
+TASK_HOMEWORK_URL = "https://welearn.sflep.com/student/TaskHomework.aspx"
+TASK_NORMAL_URL = "https://welearn.sflep.com/student/TaskNormal.aspx"
+ESSAY_PAGE_URL = "https://welearn.sflep.com/student/Essay.aspx"
+ESSAY_AJAX_URL = "https://welearn.sflep.com/ajax/Essay.aspx"
+TEST_URL = "https://welearn.sflep.com/test/Test.aspx"
+SCHOOL_TEST_URL = "https://welearn.sflep.com/test/SchoolTest.aspx"
 DEFAULT_TIMEOUT_SECONDS = 20
+
+TASK_CATEGORY_LABELS: Dict[str, str] = {
+    "sco": "教材练习",
+    "exam": "试卷测验",
+    "writing": "主观写作",
+    "oral": "口语录音",
+    "discuss": "讨论互评",
+    "attachment": "附件作业",
+    "external": "外链阅读",
+}
 
 
 class LoginError(Exception):
@@ -331,13 +353,45 @@ def get_course_ids(session, cid: str, stop_event: Optional[threading.Event] = No
         session,
         "GET",
         f"https://welearn.sflep.com/student/course_info.aspx?cid={cid}",
+        headers={"Referer": "https://welearn.sflep.com/student/index.aspx"},
         stop_event=stop_event,
     )
-    uid_m = re.search(r'"uid":(.*?),', response.text)
-    class_m = re.search(r'"classid":"(.*?)"', response.text)
-    if not uid_m or not class_m:
+    text = response.text or ""
+    if "prelogin.aspx" in text or "loginSSO" in text:
+        raise WelearnError("登录会话已过期，请重新登录")
+
+    uid = ""
+    classid = ""
+    uid_m = re.search(r'"uid"\s*:\s*"?([^",}\s]+)"?', text)
+    class_m = re.search(r'"classid"\s*:\s*"?([^",}\s]+)"?', text)
+    if uid_m:
+        uid = uid_m.group(1).strip()
+    if class_m:
+        classid = class_m.group(1).strip()
+
+    # 兼容直接从课程页 LoadTask 脚本参数兜底提取
+    if not uid or not classid:
+        task_m = re.search(
+            r"action=gettasklist[^'\"\s]*?classid=([^&'\"\s]+)[^'\"\s]*?uid=([^&'\"\s]+)",
+            text,
+            re.I,
+        )
+        if task_m:
+            classid = classid or task_m.group(1).strip()
+            uid = uid or task_m.group(2).strip()
+        else:
+            task_m2 = re.search(
+                r"action=gettasklist[^'\"\s]*?uid=([^&'\"\s]+)[^'\"\s]*?classid=([^&'\"\s]+)",
+                text,
+                re.I,
+            )
+            if task_m2:
+                uid = uid or task_m2.group(1).strip()
+                classid = classid or task_m2.group(2).strip()
+
+    if not uid or not classid:
         raise WelearnError("解析课程信息失败，请重新登录或刷新课程")
-    return uid_m.group(1), class_m.group(1)
+    return uid, classid
 
 
 def fetch_units(session, cid: str, uid: str, stop_event: Optional[threading.Event] = None) -> List[dict]:
@@ -436,3 +490,592 @@ def fetch_sections(
         return response.json()["info"]
     except Exception as e:
         raise WelearnError(f"解析单元小节列表失败: {e}")
+
+
+def parse_percent(text: Any) -> Optional[float]:
+    """将 '100%' / '85.5%' 解析为浮点数；'未完成'/空值 返回 None。"""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*%", str(text or ""))
+    return float(m.group(1)) if m else None
+
+
+def parse_score_value(text: Any) -> Optional[float]:
+    """解析 '100%' / '88 分' / '88分' / '92.5' 等成绩状态文本为数值；非成绩文本返回 None。"""
+    s = str(text or "").strip()
+    if not s:
+        return None
+    pct = parse_percent(s)
+    if pct is not None:
+        return pct
+    m = re.search(r"(\d+(?:\.\d+)?)\s*分", s)
+    if m:
+        return float(m.group(1))
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        return float(s)
+    return None
+
+
+def extract_task_id(row: Dict[str, Any]) -> str:
+    """从任务列表条目中稳健提取数字任务 ID(兼容 TaskID/TaskId/TaskHref/TaskAction 及多参函数调用)。"""
+    for key in ("TaskID", "TaskId", "taskid", "ID", "id"):
+        val = row.get(key)
+        if val is not None:
+            s = str(val).strip()
+            if s.isdigit() and int(s) > 0:
+                return s
+    action_text = f"{row.get('TaskHref') or ''} {row.get('TaskAction') or ''}"
+    m = re.search(r"(?:taskid=|TaskSco\.aspx\?[^'\"\s]*taskid=)(\d+)", action_text, re.I)
+    if m:
+        return m.group(1)
+    # 兼容 StartTaskScoReminder(123); / StartTaskSco(123, 456) / openTask('123')
+    m = re.search(r"\(\s*['\"]?(\d+)['\"]?\s*(?:,|\))", action_text)
+    if m:
+        return m.group(1)
+    return ""
+
+
+def _extract_direct_sco(href: str) -> Optional[str]:
+    """若任务链接直接指向单节 StudyCourse.aspx?...sco=xxx，则提取 sco ID。"""
+    if not href:
+        return None
+    m = re.search(r"[?&]sco=([^&'\"\s]+)", href, re.I)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"StartSCO\(['\"]([^'\"]+)['\"]", href, re.I)
+    if m:
+        return m.group(1).strip()
+    return None
+
+
+def classify_task(
+    href: str = "",
+    kind: str = "",
+    title: str = "",
+    raw: Optional[Dict[str, Any]] = None,
+) -> str:
+    """将老师发布的任务精准分类为 7 大类: sco|exam|writing|oral|discuss|attachment|external。"""
+    h = (href or "").strip()
+    hl = h.lower()
+    k = (kind or "").strip().lower()
+    t = (title or "").strip().lower()
+    combined = f"{hl} {k} {t}"
+
+    # 1. 显式页面/函数路由优先判定(最可靠)
+    if any(p in hl for p in ("tasksco.aspx", "starttasksco", "studycourse.aspx", "startsco(")):
+        return "sco"
+    if any(p in hl for p in ("schooltest.aspx", "test/test.aspx", "schooltestid=", "testid=", "starttest", "startschooltest", "starttasktest")):
+        return "exam"
+    if any(p in hl for p in ("taskwriting.aspx", "essay.aspx", "starttaskwriting", "startwriting", "startessay")):
+        return "writing"
+    if any(p in hl for p in ("taskhomework.aspx", "starttaskhomework", "starthomework")):
+        return "attachment"
+    if any(p in hl for p in ("tasknormal.aspx", "starttasknormal")):
+        if any(w in combined for w in ("讨论", "话题", "互评", "回帖", "发帖", "论坛", "bbs", "forum", "discuss")):
+            return "discuss"
+        if any(w in combined for w in ("口语", "录音", "朗读", "跟读", "配音", "语音", "oral", "speaking", "record")):
+            return "oral"
+        if any(w in combined for w in ("附件", "上传", "文档", "报告", "ppt", "pdf", "word")):
+            return "attachment"
+        return "external"
+    if hl.startswith(("http://", "https://")) and "welearn.sflep.com" not in hl:
+        return "external"
+
+    # 2. 按任务类型名与标题语义细分
+    if any(w in combined for w in ("考试", "测验", "试卷", "期中", "期末", "单元测试", "随堂测试", "小测", "quiz", "exam")):
+        return "exam"
+    if any(w in combined for w in ("写作", "作文", "翻译", "essay", "writing", "composition", "translation")):
+        return "writing"
+    if any(w in combined for w in ("口语", "录音", "朗读", "跟读", "配音", "语音", "speaking", "oral", "read aloud")):
+        return "oral"
+    if any(w in combined for w in ("讨论", "话题", "互评", "发帖", "回帖", "论坛", "discuss", "forum", "bbs", "peer")):
+        return "discuss"
+    if any(w in combined for w in ("附件", "上传", "提交文件", "实验报告", "文档提交", "attachment", "upload")):
+        return "attachment"
+    if any(w in combined for w in ("外链", "外部链接", "问卷", "视频观看", "资料阅读", "通知", "公告", "external", "survey")):
+        return "external"
+    return "sco"
+
+
+def resolve_task_entry_url(category: str, taskid: str, href: str = "", cid: str = "") -> str:
+    """根据任务类型与 TaskHref 还原实际可访问的绝对入口 URL。"""
+    h = (href or "").strip()
+    tid = str(taskid or "").strip()
+    cid_str = str(cid or "").strip()
+
+    # 若 href 本身已是完整 URL 或相对 .aspx 路径
+    if re.match(r"^https?://", h, re.I):
+        return h
+    url_m = re.search(r"(['\"])((?:https?://|/)[^'\"]+)\1", h, re.I)
+    if url_m:
+        return urljoin(AJAX_BASE + "/", url_m.group(2))
+    if ".aspx" in h.lower() and "(" not in h:
+        return urljoin(AJAX_BASE + "/student/", h)
+
+    if category == "exam":
+        if "schooltest" in h.lower():
+            return f"{SCHOOL_TEST_URL}?schooltestid={tid}" if tid else SCHOOL_TEST_URL
+        return f"{TEST_URL}?testId={tid}" if tid else TEST_URL
+    if category == "writing":
+        if "essay" in h.lower():
+            return f"{ESSAY_PAGE_URL}?taskid={tid}" if tid else ESSAY_PAGE_URL
+        return f"{TASK_WRITING_URL}?taskid={tid}" if tid else TASK_WRITING_URL
+    if category == "attachment":
+        return f"{TASK_HOMEWORK_URL}?taskid={tid}" if tid else TASK_HOMEWORK_URL
+    if category in ("discuss", "external", "oral"):
+        if "tasksco" in h.lower() or "starttasksco" in h.lower():
+            return f"{TASK_SCO_URL}?taskid={tid}" if tid else TASK_SCO_URL
+        if tid:
+            return f"{TASK_NORMAL_URL}?taskid={tid}&cid={cid_str}" if cid_str else f"{TASK_NORMAL_URL}?taskid={tid}"
+        return TASK_NORMAL_URL
+    return f"{TASK_SCO_URL}?taskid={tid}" if tid else TASK_SCO_URL
+
+
+def detect_anti_cheat_or_captcha(html_text: str) -> Optional[str]:
+    """检测强制人机校验与监考场景（图形验证码、滑块校验、人脸识别、防切屏监考）。"""
+    text = html_text or ""
+    low = text.lower()
+    checks = [
+        (("checknocaptcha", "nc_wrapper", "aliyun_captcha", "geetest", "滑块验证", "滑动验证"), "滑块人机验证"),
+        (("faceverify", "face_verify", "facerecognition", "人脸识别", "人脸核验", "开启摄像头监考"), "人脸识别监考"),
+        (("防切屏", "切屏次数", "离开考试页面超过", "anti_cheat", "proctor"), "防切屏监考限制"),
+        (("validatecode.aspx", "verifycode.aspx", "图形验证码", "请输入验证码"), "图形验证码校验"),
+    ]
+    for keywords, reason in checks:
+        if any(k in low for k in keywords):
+            return reason
+    return None
+
+
+def _normalize_task_row(row: Dict[str, Any], cid: str) -> Optional[dict]:
+    """将平台任务行标准化为统一结构，便于界面展示与多类型串行引擎处理。"""
+    taskid = extract_task_id(row)
+    title = str(
+        row.get("TaskName")
+        or row.get("Title")
+        or row.get("Name")
+        or row.get("title")
+        or ""
+    ).strip()
+    if not taskid and not title:
+        return None
+    href = str(row.get("TaskHref") or row.get("TaskAction") or "").strip()
+    kind = str(row.get("TaskTypeName") or row.get("TaskType") or "作业任务").strip() or "作业任务"
+    status = str(row.get("Status") or row.get("State") or "").strip()
+    score = parse_score_value(status)
+    completed = (
+        any(k in status for k in ("已完成", "已提交", "已批改"))
+        or (score is not None)
+    ) and ("未完成" not in status)
+    start_time = str(row.get("StartDateStr") or row.get("StartTime") or "").strip()
+    end_time = str(row.get("EndDateStr") or row.get("EndTime") or "").strip()
+    direct_sco = _extract_direct_sco(href)
+    category = classify_task(href=href, kind=kind, title=title, raw=row)
+    entry_url = resolve_task_entry_url(category, taskid, href=href, cid=str(cid))
+
+    return {
+        "taskid": taskid,
+        "cid": str(cid),
+        "title": title or f"作业任务 #{taskid}",
+        "kind": kind,
+        "category": category,
+        "category_label": TASK_CATEGORY_LABELS.get(category, "作业任务"),
+        "entry_url": entry_url,
+        "status": status or ("已完成" if completed else "未完成"),
+        "score": score,
+        "completed": completed,
+        "start_time": start_time,
+        "end_time": end_time,
+        "href": href,
+        "direct_sco": direct_sco,
+        "raw": row,
+    }
+
+
+def fetch_tasks(
+    session,
+    cid: str,
+    uid: str,
+    classid: str,
+    page_size: int = 20,
+    max_pages: int = 20,
+    stop_event: Optional[threading.Event] = None,
+    on_log: Callable[[str], None] = _noop,
+) -> List[dict]:
+    """只读分页拉取指定课程中老师发布的全部作业/任务列表(与平台「任务」页签同源)。"""
+    cid_str = str(cid)
+    headers = {
+        "Referer": f"https://welearn.sflep.com/student/course_info.aspx?cid={cid_str}",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    tasks: List[dict] = []
+    seen_ids: set[str] = set()
+    seen_pages: set[str] = set()
+    offset = 0
+
+    for page_index in range(max_pages):
+        if stop_event is not None and stop_event.is_set():
+            raise WelearnError("已停止")
+        response = request_with_retry(
+            session,
+            "GET",
+            TASK_LIST_URL,
+            params={
+                "action": "gettasklist",
+                "cid": cid_str,
+                "classid": str(classid),
+                "uid": str(uid),
+                "s": page_size,
+                "pi": page_index,
+                "nocache": f"{time.time():.6f}",
+            },
+            headers=headers,
+            stop_event=stop_event,
+            on_log=on_log,
+        )
+        raw_text = getattr(response, "text", "") or ""
+        if "prelogin.aspx" in raw_text or "loginSSO" in raw_text:
+            raise WelearnError("登录会话已过期，请重新登录")
+        if raw_text and raw_text in seen_pages:
+            break
+        seen_pages.add(raw_text)
+
+        try:
+            data = response.json()
+        except Exception as e:
+            raise WelearnError(f"作业任务列表返回异常(可能未登录或课程不可用): {e}")
+
+        ret = data.get("ret", 0)
+        if ret not in (0, "0"):
+            mess = data.get("mess") or data.get("msg") or ""
+            suffix = f" {mess}" if mess else ""
+            raise WelearnError(f"作业任务列表返回错误(ret={ret}{suffix})")
+
+        rows = data.get("list")
+        if rows is None:
+            rows = data.get("info") or []
+        if not isinstance(rows, list):
+            raise WelearnError("作业任务列表数据结构异常")
+
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            item = _normalize_task_row(row, cid_str)
+            if not item:
+                continue
+            dedup_key = item["taskid"] or f"title:{item['title']}:{item['end_time']}"
+            if dedup_key in seen_ids:
+                continue
+            seen_ids.add(dedup_key)
+            tasks.append(item)
+
+        offset += len(rows)
+        total = data.get("count")
+        try:
+            total_int = int(total) if total is not None else len(rows)
+        except (TypeError, ValueError):
+            total_int = len(rows)
+
+        if not rows or offset >= total_int or len(rows) < page_size:
+            break
+
+    return tasks
+
+
+def _strip_html(fragment: str) -> str:
+    cleaned = re.sub(r"<[^>]+>", " ", fragment or "")
+    cleaned = html_lib.unescape(cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def parse_task_items_html(html_text: str, default_cid: str = "") -> List[dict]:
+    """从 TaskSco.aspx 页面 HTML 解析该作业任务下的全部练习条目。
+
+    第二列通常是百分比正确率(如 '100%' / '85%')或 '未完成'，
+    同时兼容带额外参数 StartSCO('scoid', 'cid') 与 StudyCourse.aspx?sco=... 链接格式。
+    """
+    m = re.search(r"<tbody[^>]*>(.*?)</tbody>", html_text or "", re.S | re.I)
+    body = m.group(1) if m else (html_text or "")
+
+    items: List[dict] = []
+    seen_scos: set[str] = set()
+    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", body, re.S | re.I):
+        scoid = ""
+        item_cid = str(default_cid)
+
+        sco_call = re.search(r"StartSCO\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*['\"]?(\d+)['\"]?)?", row, re.I)
+        if sco_call:
+            scoid = sco_call.group(1).strip()
+            if sco_call.group(2):
+                item_cid = sco_call.group(2).strip()
+        else:
+            href_m = re.search(r"StudyCourse\.aspx\?([^'\"\s>]+)", row, re.I)
+            if href_m:
+                qs = parse_qs(html_lib.unescape(href_m.group(1)))
+                sco_vals = qs.get("sco") or qs.get("scoid") or []
+                if sco_vals:
+                    scoid = sco_vals[0].strip()
+                cid_vals = qs.get("cid") or []
+                if cid_vals and cid_vals[0].strip():
+                    item_cid = cid_vals[0].strip()
+
+        if not scoid or scoid in seen_scos:
+            continue
+        seen_scos.add(scoid)
+
+        # 提取练习标题(优先 <a> 内部文本，剥离嵌套标签并反转义 HTML 实体)
+        a_match = re.search(r"<a[^>]*>(.*?)</a>", row, re.S | re.I)
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S | re.I)
+        location = _strip_html(a_match.group(1)) if a_match else (_strip_html(cells[0]) if cells else scoid)
+
+        raw_status = ""
+        for cell in cells[1:]:
+            sp = re.search(r"<span[^>]*>(.*?)</span>", cell, re.S | re.I)
+            candidate = _strip_html(sp.group(1)) if sp else _strip_html(cell)
+            if candidate:
+                raw_status = candidate
+                break
+
+        score = parse_score_value(raw_status)
+        complete = (
+            any(k in raw_status for k in ("已完成", "已提交", "已批改"))
+            or (score is not None)
+        ) and ("未完成" not in raw_status)
+        items.append({
+            "id": scoid,
+            "cid": item_cid,
+            "location": location or scoid,
+            "status": raw_status or ("已完成" if complete else "未完成"),
+            "score": score,
+            "complete": complete,
+            "iscomplete": "已完成" if complete else "未完成",
+            "isvisible": "true",
+            "learntime": 0,
+        })
+    return items
+
+
+def parse_sco_questions_html(html_text: str) -> List[dict]:
+    """从课件模板 HTML 解析题目及参考答案（支持经典 et-* 控件与新版 data-solution 控件）。"""
+    text = html_text or ""
+    questions: List[dict] = []
+
+    # 1. 经典课件填空 <et-blank ...>答案</et-blank>
+    for m in re.finditer(r"<et-blank([^>]*)>(.*?)</et-blank>", text, re.S | re.I):
+        attrs, body = m.group(1), m.group(2)
+        if "noinput" in attrs.lower():
+            continue
+        ans = _strip_html(body)
+        if ans:
+            questions.append({"type": "blank", "answer": ans, "scored": "notscored" not in attrs.lower()})
+
+    # 2. 经典课件判断 <et-tof key="t|f">
+    for m in re.finditer(r"<et-tof[^>]*\bkey=[\"']([tf])[\"']", text, re.S | re.I):
+        questions.append({"type": "tof", "answer": m.group(1).lower(), "scored": True})
+
+    # 3. 经典课件单选/多选/下拉 <et-choice key="..."> / <et-select key="...">
+    for m in re.finditer(r"<et-(?:choice|select)[^>]*\bkey=[\"']([^\"']+)[\"']", text, re.S | re.I):
+        questions.append({"type": "choice", "answer": html_lib.unescape(m.group(1)).strip(), "scored": True})
+
+    # 4. 新版 AI 增强课件 data-solution 填空/选择
+    if not questions:
+        for m in re.finditer(r"<input[^>]*\bdata-solution=[\"']([^\"']+)[\"']", text, re.S | re.I):
+            ans = html_lib.unescape(m.group(1)).split("/")[0].strip()
+            if ans:
+                questions.append({"type": "blank", "answer": ans, "scored": True})
+        for m in re.finditer(r"<li[^>]*\bdata-solution(?:=[\"']([^\"']*)[\"'])?[^>]*>(.*?)</li>", text, re.S | re.I):
+            ans = _strip_html(m.group(2)) or (m.group(1) or "").strip()
+            if ans:
+                questions.append({"type": "choice", "answer": ans, "scored": True})
+
+    return questions
+
+
+def _js_escape_interaction(s: str) -> str:
+    return quote(str(s or ""), safe="@*_+-./")
+
+
+def generate_sco_interactions(questions: List[dict], crate: Any) -> Tuple[List[dict], str]:
+    """按目标正确率生成 SCORM cmi.interactions 与 [INTERACTIONINFO] 明细，使答题记录真实完整。"""
+    if not questions:
+        return [], ""
+    try:
+        target_rate = max(0, min(100, int(float(str(crate).strip()))))
+    except Exception:
+        target_rate = 90
+
+    scored_indices = [i for i, q in enumerate(questions) if q.get("scored", True)]
+    correct_set: set[int] = set()
+    if scored_indices:
+        want_ok = int(round(len(scored_indices) * target_rate / 100.0))
+        want_ok = max(0, min(len(scored_indices), want_ok))
+        picked = list(scored_indices)
+        random.shuffle(picked)
+        correct_set = set(picked[:want_ok])
+
+    interactions_json: List[dict] = []
+    info_parts: List[str] = []
+    for idx, q in enumerate(questions):
+        qtype = q.get("type", "blank")
+        ans = str(q.get("answer") or "")
+        scored = bool(q.get("scored", True))
+        is_ok = (idx in correct_set) if scored else True
+
+        if qtype == "tof":
+            learner = ans if is_ok else ("f" if ans == "t" else "t")
+        elif qtype == "choice":
+            learner = ans if is_ok else ("B" if ans.upper() == "A" else "A")
+        else:
+            learner = ans if is_ok else f"answer_{idx + 1}"
+
+        result = "neutral" if not scored else ("correct" if is_ok else "wrong")
+        obj: Dict[str, Any] = {
+            "id": f"interaction_{idx}",
+            "type": qtype,
+            "student_response": learner,
+            "result": result,
+            "weighting": "1",
+        }
+        if is_ok or not scored:
+            obj["correct_responses"] = [{"pattern": ans}]
+        interactions_json.append(obj)
+        info_parts.append(f"{idx}[]false[]false[]{_js_escape_interaction(learner)}[]{result}")
+
+    return interactions_json, "$$".join(info_parts)
+
+
+def fetch_sco_interactions(
+    session,
+    cid: str,
+    scoid: str,
+    crate: Any,
+    referer: Optional[str] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> Tuple[List[dict], str]:
+    """尝试通过 scoAddr 拉取课件模板并构造真实答题交互明细；任何异常静默降级为空。"""
+    try:
+        ref = referer or f"https://welearn.sflep.com/Student/StudyCourse.aspx?cid={cid}&sco={scoid}"
+        resp = session.post(
+            AJAX_SCO_URL,
+            data={"action": "scoAddr", "cid": str(cid), "scoid": str(scoid)},
+            headers={"Referer": ref},
+        )
+        data = resp.json()
+        if data.get("ret") not in (0, "0") or not data.get("addr"):
+            return [], ""
+        addr_part = str(data["addr"]).split("|")[0].strip()
+        sco_url = addr_part if addr_part.startswith("http") else ("https:" + addr_part)
+        m = re.search(r"#/(\d+)/([\d\-]+)", sco_url)
+        if not m:
+            return [], ""
+        unit_no, file_slug = m.group(1), m.group(2)
+        base_path = sco_url.split("#", 1)[0].rsplit("/", 1)[0]
+        template_url = f"{base_path}/data/{unit_no}/{file_slug}.html"
+        if stop_event is not None and stop_event.is_set():
+            return [], ""
+        tpl_resp = session.get(template_url, headers={"Referer": ref})
+        if getattr(tpl_resp, "status_code", 200) != 200:
+            return [], ""
+        html_text = getattr(tpl_resp, "text", "") or ""
+        questions = parse_sco_questions_html(html_text)
+        if not questions:
+            return [], ""
+        return generate_sco_interactions(questions, crate)
+    except Exception:
+        return [], ""
+
+
+def fetch_task_items(
+    session,
+    cid: str,
+    taskid: str,
+    task_href: str = "",
+    task_title: str = "",
+    task_category: str = "",
+    entry_url: str = "",
+    stop_event: Optional[threading.Event] = None,
+    on_log: Callable[[str], None] = _noop,
+) -> List[dict]:
+    """只读拉取某条老师布置作业内部的可练习条目列表。
+
+    - 若任务指向 TaskSco.aspx 或直接指向 StudyCourse.aspx，解析全部 SCORM 练习子条目；
+    - 若任务属于独立试卷/主观写作/口语录音/讨论互评/附件上传/外链阅读，亦会尝试检测页面内是否内嵌 SCORM 练习，
+      未内嵌时返回空列表交由扩展任务处理器接管。
+    """
+    cid_str = str(cid)
+    tid_str = str(taskid).strip()
+    cat = task_category or classify_task(href=task_href, title=task_title)
+
+    # 若任务本身直接指向某个单节 StudyCourse 链接且没有 taskid，直接封装返回
+    direct_sco = _extract_direct_sco(task_href)
+    if direct_sco and not tid_str:
+        return [{
+            "id": direct_sco,
+            "cid": cid_str,
+            "location": task_title or direct_sco,
+            "status": "未完成",
+            "score": None,
+            "complete": False,
+            "iscomplete": "未完成",
+            "isvisible": "true",
+            "learntime": 0,
+        }]
+
+    if not tid_str:
+        return []
+
+    # 非 SCORM 扩展任务若无 TaskSco 特征，不强行 GET TaskSco.aspx（避免对试卷/写作页发错端点），
+    # 而是直接探查其真实入口页是否暗含 StartSCO 练习；外链任务直接交扩展引擎处理。
+    if cat in ("exam", "writing", "oral", "discuss", "attachment", "external"):
+        target_url = entry_url or resolve_task_entry_url(cat, tid_str, href=task_href, cid=cid_str)
+        if cat == "external" and "welearn.sflep.com" not in target_url.lower():
+            return []
+        try:
+            response = request_with_retry(
+                session,
+                "GET",
+                target_url,
+                headers={"Referer": f"https://welearn.sflep.com/student/course_info.aspx?cid={cid_str}"},
+                stop_event=stop_event,
+                on_log=on_log,
+            )
+            raw_html = getattr(response, "text", "") or ""
+            if "prelogin.aspx" in raw_html or "loginSSO" in raw_html:
+                raise WelearnError("登录会话已过期，请重新登录")
+            embedded = parse_task_items_html(raw_html, default_cid=cid_str)
+            if embedded:
+                return embedded
+        except WelearnError:
+            raise
+        except Exception:
+            pass
+        return []
+
+    response = request_with_retry(
+        session,
+        "GET",
+        TASK_SCO_URL,
+        params={"taskid": tid_str},
+        headers={"Referer": f"https://welearn.sflep.com/student/course_info.aspx?cid={cid_str}"},
+        stop_event=stop_event,
+        on_log=on_log,
+    )
+    status_code = getattr(response, "status_code", 200)
+    if status_code != 200:
+        raise WelearnError(f"作业详情页打开失败(HTTP {status_code})")
+    raw_html = getattr(response, "text", "") or ""
+    if "prelogin.aspx" in raw_html or "loginSSO" in raw_html:
+        raise WelearnError("登录会话已过期，请重新登录")
+
+    items = parse_task_items_html(raw_html, default_cid=cid_str)
+    if not items and direct_sco:
+        return [{
+            "id": direct_sco,
+            "cid": cid_str,
+            "location": task_title or direct_sco,
+            "status": "未完成",
+            "score": None,
+            "complete": False,
+            "iscomplete": "未完成",
+            "isvisible": "true",
+            "learntime": 0,
+        }]
+    return items
