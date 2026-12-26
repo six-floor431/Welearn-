@@ -15,7 +15,7 @@ from behavior import (
     format_duration,
     parse_cmi_seconds,
 )
-from welearn_common import LoginError, WelearnError
+from welearn_common import LoginError, SessionExpiredError, WelearnError
 
 AJAX_URL = "https://welearn.sflep.com/Ajax/SCO.aspx"
 
@@ -66,14 +66,6 @@ class TimeTask:
 
     def fetch_units(self, cid) -> List[dict]:
         self.cid = str(cid)
-        welearn_common.request_with_retry(
-            self.session,
-            "GET",
-            "https://welearn.sflep.com/2019/student/course_info.aspx?cid=" + self.cid,
-            headers={"Referer": "https://welearn.sflep.com/2019/student/index.aspx"},
-            stop_event=self.stop_event,
-            on_log=self.on_log,
-        )
         self.uid, self.classid = welearn_common.get_course_ids(
             self.session, self.cid, stop_event=self.stop_event
         )
@@ -127,10 +119,12 @@ class TimeTask:
                 self.session,
                 "GET",
                 f"https://welearn.sflep.com/ajax/StudyStat.aspx?action=scoLeaves&cid={self.cid}&uid={self.uid}&unitidx={unit}&classid={self.classid}",
-                headers={"Referer": "https://welearn.sflep.com/2019/student/course_info.aspx?cid=" + self.cid},
+                headers={"Referer": "https://welearn.sflep.com/student/course_info.aspx?cid=" + self.cid},
                 stop_event=self.stop_event,
                 on_log=self.on_log,
             )
+            if welearn_common.is_session_expired_response(response):
+                raise SessionExpiredError("登录会话已过期，请重新登录")
             if "异常" in response.text or "出错了" in response.text:
                 self.on_log(f"[警告] 单元 {unit + 1} 不可用，已跳过")
                 continue
@@ -241,17 +235,23 @@ class TimeTask:
             prev_uno = uno
 
             learning_time = self._sample_learning_time(param)
-            ok_item, learned = self._study_one_chapter(
-                uno=uno,
-                idx=idx,
-                total_count=total_count,
-                chapter=chapter,
-                learning_time=learning_time,
-                succeed=succeed,
-                failed=len(errors),
-                skipped=skipped,
-                errors=errors,
-            )
+            try:
+                ok_item, learned = self._study_one_chapter(
+                    uno=uno,
+                    idx=idx,
+                    total_count=total_count,
+                    chapter=chapter,
+                    learning_time=learning_time,
+                    succeed=succeed,
+                    failed=len(errors),
+                    skipped=skipped,
+                    errors=errors,
+                )
+            except SessionExpiredError as e:
+                processed_active += 1
+                errors.append(f"{loc}: {e}")
+                self.on_log(f"[错误] {e}，已安全停止后续时长队列")
+                break
             total_learned_seconds += learned
             if ok_item:
                 succeed += 1
@@ -375,7 +375,7 @@ class TimeTask:
         )
 
         common_headers = {
-            "Referer": f"https://welearn.sflep.com/Student/StudyCourse.aspx?cid={self.cid}&classid={self.classid}&sco={chapter['id']}"
+            "Referer": f"https://welearn.sflep.com/student/StudyCourse.aspx?cid={self.cid}&classid={self.classid}&sco={chapter['id']}"
         }
         common_data = {"uid": self.uid, "cid": self.cid, "scoid": chapter["id"]}
 
@@ -389,6 +389,8 @@ class TimeTask:
                     return False, 0
 
             response = self._post_ajax({**common_data, "action": "getscoinfo_v7"}, common_headers)
+            if welearn_common.is_session_expired_response(response):
+                raise SessionExpiredError("登录会话已过期，请重新登录")
 
             if "学习数据不正确" in response.text:
                 if jitter > 0:
@@ -397,25 +399,35 @@ class TimeTask:
                         return False, 0
                 self._post_ajax({**common_data, "action": "startsco160928"}, common_headers)
                 response = self._post_ajax({**common_data, "action": "getscoinfo_v7"}, common_headers)
+                if welearn_common.is_session_expired_response(response):
+                    raise SessionExpiredError("登录会话已过期，请重新登录")
                 if "学习数据不正确" in response.text:
                     self.on_log(f"[错误] 章节数据初始化失败: {loc}")
                     errors.append(loc)
                     return False, 0
 
-            return_json = response.json().get("comment", "")
-            if "cmi" in return_json:
-                cmi = json.loads(return_json)["cmi"]
-                crate = cmi["score"]["scaled"]
-                cstatus = cmi["completion_status"]
-                progress = cmi["progress_measure"]
-                total_time_raw = str(cmi["total_time"])
-                session_time_raw = str(cmi["session_time"])
-            else:
-                crate = ""
-                cstatus = "not_attempted"
-                progress = "0"
-                total_time_raw = "0"
-                session_time_raw = "0"
+            try:
+                return_json = response.json().get("comment", "")
+            except Exception:
+                return_json = ""
+            crate = ""
+            cstatus = "not_attempted"
+            progress = "0"
+            total_time_raw = "0"
+            session_time_raw = "0"
+            if isinstance(return_json, str) and "cmi" in return_json:
+                try:
+                    cmi = json.loads(return_json).get("cmi") or {}
+                    if isinstance(cmi, dict):
+                        score_obj = cmi.get("score")
+                        if isinstance(score_obj, dict):
+                            crate = str(score_obj.get("scaled", ""))
+                        cstatus = str(cmi.get("completion_status", cstatus))
+                        progress = str(cmi.get("progress_measure", progress))
+                        total_time_raw = str(cmi.get("total_time", "0"))
+                        session_time_raw = str(cmi.get("session_time", "0"))
+                except Exception:
+                    pass
 
             base_total_sec = parse_cmi_seconds(total_time_raw)
 
@@ -528,7 +540,7 @@ class TimeTask:
             if jitter > 0:
                 self.controller.sleep_interruptible(jitter * 0.6, allow_skip=False)
 
-            self._post_ajax(
+            save_resp = self._post_ajax(
                 {
                     **common_data,
                     "action": "savescoinfo160928",
@@ -540,8 +552,16 @@ class TimeTask:
                 },
                 common_headers,
             )
+            if welearn_common.is_session_expired_response(save_resp):
+                raise SessionExpiredError("登录会话已过期，请重新登录")
+            if not welearn_common.response_ret_ok(save_resp, allow_empty=True):
+                self.on_log(f"[错误] 章节时长保存失败(服务端拒绝): {loc}")
+                errors.append(loc)
+                return False, actual_sec
             self.on_log(f"[完成] {loc} | 本次有效记录 {actual_sec} 秒")
             return True, actual_sec
+        except SessionExpiredError:
+            raise
         except WelearnError as e:
             if self._stopped():
                 self.on_log(f"[停止] 已中断当前小节: {loc}")

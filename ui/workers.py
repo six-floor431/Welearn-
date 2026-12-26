@@ -49,15 +49,22 @@ class LoginWorker(_CancelableWorker):
             )
             courses = welearn_common.fetch_courses(session, stop_event=self.stop_event)
         except (LoginError, WelearnError) as e:
+            if hasattr(session, "close"):
+                session.close()
             if not self.stop_event.is_set():
                 self.failed.emit(self.epoch, str(e))
             return
         except Exception as e:
+            if hasattr(session, "close"):
+                session.close()
             if not self.stop_event.is_set():
                 self.failed.emit(self.epoch, f"网络或服务异常: {e}")
             return
-        if not self.stop_event.is_set():
-            self.logged_in.emit(self.epoch, session, courses)
+        if self.stop_event.is_set():
+            if hasattr(session, "close"):
+                session.close()
+            return
+        self.logged_in.emit(self.epoch, session, courses)
 
 
 class RefreshCoursesWorker(_CancelableWorker):
@@ -96,13 +103,6 @@ class UnitsWorker(_CancelableWorker):
 
     def run(self) -> None:
         try:
-            welearn_common.request_with_retry(
-                self.session,
-                "GET",
-                "https://welearn.sflep.com/2019/student/course_info.aspx?cid=" + self.cid,
-                headers={"Referer": "https://welearn.sflep.com/2019/student/index.aspx"},
-                stop_event=self.stop_event,
-            )
             uid, classid = welearn_common.get_course_ids(
                 self.session, self.cid, stop_event=self.stop_event
             )
@@ -456,3 +456,23 @@ class AITestWorker(QThread):
     def run(self) -> None:
         ok, msg = AIAssistant(self.ai_config).test_connection()
         self.finished_test.emit(ok, msg)
+
+
+class KeepAliveWorker(_CancelableWorker):
+    """后台轻量级空闲保活探测线程（遇会话失效时自动触发单飞续期）。"""
+
+    alive = Signal(int, bool)
+
+    def __init__(self, epoch: int, session: Any, parent=None):
+        super().__init__(parent)
+        self.epoch = epoch
+        self.session = session
+
+    def run(self) -> None:
+        ok = False
+        try:
+            ok = welearn_common.keep_session_alive(self.session, stop_event=self.stop_event)
+        except Exception:
+            ok = False
+        if not self.stop_event.is_set():
+            self.alive.emit(self.epoch, ok)

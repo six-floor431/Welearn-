@@ -16,7 +16,7 @@ from behavior import (
     parse_cmi_seconds,
 )
 from welearn_accuracy import AJAX_URL, build_sco_payload
-from welearn_common import WelearnError
+from welearn_common import SessionExpiredError, WelearnError
 
 
 def _default_log(msg: str) -> None:
@@ -65,14 +65,6 @@ class ComboTask:
 
     def fetch_units(self, cid) -> List[dict]:
         self.cid = str(cid)
-        welearn_common.request_with_retry(
-            self.session,
-            "GET",
-            "https://welearn.sflep.com/2019/student/course_info.aspx?cid=" + self.cid,
-            headers={"Referer": "https://welearn.sflep.com/2019/student/index.aspx"},
-            stop_event=self.stop_event,
-            on_log=self.on_log,
-        )
         self.uid, self.classid = welearn_common.get_course_ids(
             self.session, self.cid, stop_event=self.stop_event
         )
@@ -117,7 +109,7 @@ class ComboTask:
         self.behavior.validate()
 
         info_headers = {
-            "Referer": f"https://welearn.sflep.com/2019/student/course_info.aspx?cid={self.cid}",
+            "Referer": f"https://welearn.sflep.com/student/course_info.aspx?cid={self.cid}",
         }
         indices = list(range(0, len(self.units))) if all_units else [u - 1 for u in (unit_list or [])]
         queue: List[Tuple[int, dict]] = []
@@ -132,6 +124,8 @@ class ComboTask:
                 stop_event=self.stop_event,
                 on_log=self.on_log,
             )
+            if welearn_common.is_session_expired_response(resp):
+                raise SessionExpiredError("登录会话已过期，请重新登录")
             if "异常" in resp.text or "出错了" in resp.text:
                 self.on_log(f"[警告] 单元 {unit_idx + 1} 不可用，已跳过")
                 continue
@@ -229,7 +223,7 @@ class ComboTask:
             crate = str(self._sample(accuracy_param))
             study_sec = max(1, self._sample(time_param))
             sco_headers = {
-                "Referer": f"https://welearn.sflep.com/Student/StudyCourse.aspx?cid={self.cid}&classid={self.classid}&sco={chapter['id']}"
+                "Referer": f"https://welearn.sflep.com/student/StudyCourse.aspx?cid={self.cid}&classid={self.classid}&sco={chapter['id']}"
             }
             common_data = {"uid": self.uid, "cid": self.cid, "scoid": chapter["id"]}
 
@@ -238,8 +232,12 @@ class ComboTask:
             )
 
             try:
-                self._post_ajax({**common_data, "action": "startsco160928"}, sco_headers)
+                start_resp = self._post_ajax({**common_data, "action": "startsco160928"}, sco_headers)
+                if welearn_common.is_session_expired_response(start_resp):
+                    raise SessionExpiredError("登录会话已过期，请重新登录")
                 info_resp = self._post_ajax({**common_data, "action": "getscoinfo_v7"}, sco_headers)
+                if welearn_common.is_session_expired_response(info_resp):
+                    raise SessionExpiredError("登录会话已过期，请重新登录")
                 total_time_raw = "0"
                 session_time_raw = "0"
                 try:
@@ -348,7 +346,9 @@ class ComboTask:
                     },
                     sco_headers,
                 )
-                w1 = '"ret":0' in r1.text
+                if welearn_common.is_session_expired_response(r1):
+                    raise SessionExpiredError("登录会话已过期，请重新登录")
+                w1 = welearn_common.response_ret_ok(r1)
                 way1_succeed += 1 if w1 else 0
                 way1_failed += 0 if w1 else 1
 
@@ -364,7 +364,9 @@ class ComboTask:
                     },
                     sco_headers,
                 )
-                w2 = '"ret":0' in r2.text
+                if welearn_common.is_session_expired_response(r2):
+                    raise SessionExpiredError("登录会话已过期，请重新登录")
+                w2 = welearn_common.response_ret_ok(r2)
                 way2_succeed += 1 if w2 else 0
                 way2_failed += 0 if w2 else 1
                 processed_active += 1
@@ -373,6 +375,13 @@ class ComboTask:
                     f"[交卷] {loc} | 时长 {actual_sec}s | 正确率 {crate:>3}% | "
                     f"方式1:{'成功' if w1 else '失败'} / 方式2:{'成功' if w2 else '失败'}"
                 )
+            except SessionExpiredError as e:
+                way1_failed += 1
+                way2_failed += 1
+                processed_active += 1
+                errors.append(f"{loc}: {e}")
+                self.on_log(f"[错误] {e}，已安全停止后续队列")
+                break
             except WelearnError as e:
                 if self._stopped():
                     self.on_log(f"[停止] 已中断全流程小节: {loc}")

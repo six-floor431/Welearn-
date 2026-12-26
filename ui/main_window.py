@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QBrush, QColor, QDesktopServices, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -54,6 +54,7 @@ from ui.strategy_page import StrategyPage
 from ui.widgets import SegmentedControl, StatusBadge, ToggleSwitch
 from ui.workers import (
     HomeworkRunWorker,
+    KeepAliveWorker,
     LoginWorker,
     RefreshCoursesWorker,
     SectionsWorker,
@@ -132,6 +133,12 @@ class MainWindow(QMainWindow):
         self._running = False
         self._active_workers: List[Any] = []
         self._study_worker: Optional[Any] = None
+        self._units_worker: Optional[Any] = None
+        self._hw_list_worker: Optional[Any] = None
+        self._keepalive_worker: Optional[Any] = None
+        self._keepalive_timer = QTimer(self)
+        self._keepalive_timer.setInterval(180_000)
+        self._keepalive_timer.timeout.connect(self._on_keepalive_tick)
         self._current_course_name: str = ""
         self._current_mode: str = self.settings.last_mode
 
@@ -1096,7 +1103,12 @@ class MainWindow(QMainWindow):
 
     def _on_login_success(self, epoch: int, user: str, pwd: str, session: Any, courses: List[dict]) -> None:
         if epoch != self._session_epoch:
+            if hasattr(session, "close"):
+                session.close()
             return
+        old_session = self.session
+        if old_session is not None and old_session is not session and hasattr(old_session, "close"):
+            old_session.close()
         self.session = session
         self.logged_user = user
         self.logged_pwd = pwd
@@ -1111,6 +1123,7 @@ class MainWindow(QMainWindow):
         self._pending_restore_secs.clear()
         self._hw_auto_select_todo.clear()
         self._update_hw_nav_badge()
+        self._keepalive_timer.start()
 
         self.login_btn.setEnabled(True)
         self.login_btn.setText("登录并同步课程")
@@ -1137,6 +1150,7 @@ class MainWindow(QMainWindow):
         if self._running:
             QMessageBox.warning(self, "任务运行中", "请先停止当前任务后再切换账号。")
             return
+        self._keepalive_timer.stop()
         self._session_epoch += 1
         self._course_epoch += 1
         self._clear_section_queue()
@@ -1145,7 +1159,17 @@ class MainWindow(QMainWindow):
         self._pending_restore_secs.clear()
         self._hw_auto_select_todo.clear()
 
+        for w in (self._units_worker, self._hw_list_worker, self._keepalive_worker):
+            if w is not None and hasattr(w, "request_stop"):
+                w.request_stop()
+        self._units_worker = None
+        self._hw_list_worker = None
+        self._keepalive_worker = None
+
+        old_session = self.session
         self.session = None
+        if old_session is not None and hasattr(old_session, "close"):
+            old_session.close()
         self.logged_user = ""
         self.logged_pwd = ""
         self.courses = []
@@ -1229,19 +1253,54 @@ class MainWindow(QMainWindow):
         if cid and self.session and not self._running:
             self._load_units(cid, preserve_selection=False, silent=False)
 
+    def _on_keepalive_tick(self) -> None:
+        """空闲期间每 3 分钟轻探一次会话活性，遇服务端过期则静默单飞续期。"""
+        if self.session is None or self._running or self._keepalive_worker is not None:
+            return
+        worker = KeepAliveWorker(self._session_epoch, self.session, self)
+        worker.alive.connect(self._on_keepalive_done)
+        self._keepalive_worker = worker
+        self._track_worker(worker)
+
+    def _on_keepalive_done(self, epoch: int, ok: bool) -> None:
+        self._keepalive_worker = None
+        if epoch != self._session_epoch or self.session is None:
+            return
+        if not ok and not self._running:
+            self.global_status_badge.set_state("会话待重连", "warn")
+            self._append_log("[警告] 会话保活检测异常，下次操作或重新登录将自动恢复会话。")
+
     def _load_units(self, cid: str, preserve_selection: bool = False, silent: bool = False) -> None:
         prev_sel = self._collect_selection() if preserve_selection else None
         self._course_epoch += 1
         c_epoch = self._course_epoch
+        for w in (self._units_worker, self._hw_list_worker):
+            if w is not None and hasattr(w, "request_stop"):
+                w.request_stop()
+        self._units_worker = None
+        self._hw_list_worker = None
         self._clear_section_queue()
         self._clear_hw_queue()
         self._auto_select_todo_units.clear()
         self._pending_restore_secs.clear()
         self._hw_auto_select_todo.clear()
+        self.units = []
+        self.sections_cache.clear()
         self.hw_tasks = []
         self.hw_items_cache.clear()
         self.hw_tree.clear()
         self._update_hw_nav_badge()
+
+        if not preserve_selection:
+            self._tree_syncing = True
+            try:
+                self.unit_tree.clear()
+                loading_item = QTreeWidgetItem(self.unit_tree)
+                loading_item.setText(0, "正在加载课程单元列表...")
+                loading_item.setData(0, Qt.ItemDataRole.UserRole, ("unit_loading",))
+                loading_item.setForeground(0, QBrush(QColor("#94A3B8")))
+            finally:
+                self._tree_syncing = False
 
         if not silent:
             self.global_status_badge.set_state("加载单元中...", "info")
@@ -1253,6 +1312,7 @@ class MainWindow(QMainWindow):
             )
         )
         worker.failed.connect(lambda ep, err: self._on_units_failed(ep, err, silent))
+        self._units_worker = worker
         self._track_worker(worker)
 
     def _on_units_loaded(
@@ -1267,7 +1327,8 @@ class MainWindow(QMainWindow):
     ) -> None:
         if course_epoch != self._course_epoch:
             return
-        self.course_combo.setEnabled(not self._running)
+        self._units_worker = None
+        self.course_combo.setEnabled(not self._running and len(self.courses) > 0)
         self.current_cid = cid
         self.current_uid = uid
         self.current_classid = classid
@@ -1296,10 +1357,22 @@ class MainWindow(QMainWindow):
     def _on_units_failed(self, course_epoch: int, err: str, silent: bool) -> None:
         if course_epoch != self._course_epoch:
             return
-        self.course_combo.setEnabled(not self._running)
+        self._units_worker = None
+        self.units = []
+        self._tree_syncing = True
+        try:
+            self.unit_tree.clear()
+            err_item = QTreeWidgetItem(self.unit_tree)
+            err_item.setText(0, f"(加载课程单元失败: {err}，可切换其他课程或点击右上角「刷新」重试)")
+            err_item.setData(0, Qt.ItemDataRole.UserRole, ("unit_error",))
+            err_item.setForeground(0, QBrush(QColor("#D97706")))
+        finally:
+            self._tree_syncing = False
         if not silent:
             self.global_status_badge.set_state("加载异常", "warn")
         self._append_log(f"[错误] 加载单元失败: {err}")
+        self._update_controls_state()
+        self._update_plan_summary()
 
     # =========================================================================
     # 老师作业列表加载、树形渲染与单队列串行懒加载
@@ -1308,6 +1381,8 @@ class MainWindow(QMainWindow):
     def _load_homework_tasks(self, silent: bool = False) -> None:
         if not self.session or not self.current_cid or not self.current_uid or self._running:
             return
+        if self._hw_list_worker is not None and hasattr(self._hw_list_worker, "request_stop"):
+            self._hw_list_worker.request_stop()
         self._hw_loading_list = True
         self._clear_hw_queue()
         self.btn_hw_refresh.setEnabled(False)
@@ -1320,10 +1395,12 @@ class MainWindow(QMainWindow):
         )
         worker.loaded.connect(lambda ep, tasks: self._on_hw_tasks_loaded(ep, tasks, silent))
         worker.failed.connect(lambda ep, err: self._on_hw_tasks_failed(ep, err, silent))
+        self._hw_list_worker = worker
         self._track_worker(worker)
 
     def _on_hw_tasks_loaded(self, course_epoch: int, tasks: List[dict], silent: bool) -> None:
         self._hw_loading_list = False
+        self._hw_list_worker = None
         self.btn_hw_refresh.setEnabled(not self._running and self.session is not None)
         if course_epoch != self._course_epoch:
             return
@@ -1346,6 +1423,7 @@ class MainWindow(QMainWindow):
 
     def _on_hw_tasks_failed(self, course_epoch: int, err: str, silent: bool) -> None:
         self._hw_loading_list = False
+        self._hw_list_worker = None
         self.btn_hw_refresh.setEnabled(not self._running and self.session is not None)
         if course_epoch != self._course_epoch:
             return
@@ -1507,39 +1585,37 @@ class MainWindow(QMainWindow):
                     info_node.setForeground(0, QBrush(QColor("#1D4ED8")))
                     if auto_todo and t_dict.get("completed"):
                         hw_item.setCheckState(0, Qt.CheckState.Unchecked)
-                    return
+                else:
+                    empty = QTreeWidgetItem(hw_item)
+                    empty.setText(0, "(未识别到可执行练习条目，可点击上方「网页打开」手动查看)")
+                    empty.setData(0, Qt.ItemDataRole.UserRole, ("hw_unsupported", taskid))
+                    empty.setForeground(0, QBrush(QColor("#B45309")))
+                    if auto_todo:
+                        hw_item.setCheckState(0, Qt.CheckState.Unchecked)
+            else:
+                has_checked = False
+                for idx, entry in enumerate(items, start=1):
+                    scoid = str(entry.get("id") or "")
+                    loc = str(entry.get("location") or scoid)
+                    complete = bool(entry.get("complete"))
+                    status_text = str(entry.get("status") or ("已完成" if complete else "未完成"))
 
-                empty = QTreeWidgetItem(hw_item)
-                empty.setText(0, "(未识别到可执行练习条目，可点击上方「网页打开」手动查看)")
-                empty.setData(0, Qt.ItemDataRole.UserRole, ("hw_unsupported", taskid))
-                empty.setForeground(0, QBrush(QColor("#B45309")))
-                if auto_todo:
+                    child = QTreeWidgetItem(hw_item)
+                    child.setText(0, f"{idx}. {loc}")
+                    child.setToolTip(0, f"{idx}. {loc}")
+                    child.setText(1, status_text)
+                    child.setText(2, "已提交" if complete else "待完成")
+                    child.setData(0, Qt.ItemDataRole.UserRole, ("hw_entry", taskid, scoid, complete))
+                    child.setFlags(child.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+                    want_check = auto_todo and not complete
+                    child.setCheckState(0, Qt.CheckState.Checked if want_check else Qt.CheckState.Unchecked)
+                    if want_check:
+                        has_checked = True
+                    child.setForeground(1, QBrush(QColor("#059669" if complete else "#DC2626")))
+                    child.setForeground(2, QBrush(QColor("#64748B")))
+
+                if auto_todo and not has_checked:
                     hw_item.setCheckState(0, Qt.CheckState.Unchecked)
-                return
-
-            has_checked = False
-            for idx, entry in enumerate(items, start=1):
-                scoid = str(entry.get("id") or "")
-                loc = str(entry.get("location") or scoid)
-                complete = bool(entry.get("complete"))
-                status_text = str(entry.get("status") or ("已完成" if complete else "未完成"))
-
-                child = QTreeWidgetItem(hw_item)
-                child.setText(0, f"{idx}. {loc}")
-                child.setToolTip(0, f"{idx}. {loc}")
-                child.setText(1, status_text)
-                child.setText(2, "已提交" if complete else "待完成")
-                child.setData(0, Qt.ItemDataRole.UserRole, ("hw_entry", taskid, scoid, complete))
-                child.setFlags(child.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-                want_check = auto_todo and not complete
-                child.setCheckState(0, Qt.CheckState.Checked if want_check else Qt.CheckState.Unchecked)
-                if want_check:
-                    has_checked = True
-                child.setForeground(1, QBrush(QColor("#059669" if complete else "#DC2626")))
-                child.setForeground(2, QBrush(QColor("#64748B")))
-
-            if auto_todo and not has_checked:
-                hw_item.setCheckState(0, Qt.CheckState.Unchecked)
         finally:
             self._hw_tree_syncing = False
 
@@ -1820,41 +1896,42 @@ class MainWindow(QMainWindow):
                 empty.setText(0, "(该单元暂无小节数据)")
                 empty.setData(0, Qt.ItemDataRole.UserRole, ("empty", unit_no))
                 empty.setForeground(0, QBrush(QColor("#94A3B8")))
-                return
+                if auto_todo:
+                    unit_item.setCheckState(0, Qt.CheckState.Unchecked)
+            else:
+                has_checked_child = False
+                for sec_no, s in enumerate(raw_sections, start=1):
+                    loc = str(s.get("location", ""))
+                    visible = str(s.get("isvisible", "true")).lower() != "false"
+                    complete = "未" not in str(s.get("iscomplete", "未"))
+                    learnt_sec = parse_cmi_seconds(s.get("learntime", 0))
 
-            has_checked_child = False
-            for sec_no, s in enumerate(raw_sections, start=1):
-                loc = str(s.get("location", ""))
-                visible = str(s.get("isvisible", "true")).lower() != "false"
-                complete = "未" not in str(s.get("iscomplete", "未"))
-                learnt_sec = parse_cmi_seconds(s.get("learntime", 0))
+                    child = QTreeWidgetItem(unit_item)
+                    child.setText(0, f"{sec_no}. {loc}")
+                    child.setToolTip(0, f"{sec_no}. {loc}")
+                    child.setText(1, "未开放" if not visible else ("已完成" if complete else "未完成"))
+                    child.setText(2, format_duration(learnt_sec) if learnt_sec > 0 else "0 秒")
+                    child.setData(0, Qt.ItemDataRole.UserRole, ("section", unit_no, sec_no, complete, visible))
 
-                child = QTreeWidgetItem(unit_item)
-                child.setText(0, f"{sec_no}. {loc}")
-                child.setToolTip(0, f"{sec_no}. {loc}")
-                child.setText(1, "未开放" if not visible else ("已完成" if complete else "未完成"))
-                child.setText(2, format_duration(learnt_sec) if learnt_sec > 0 else "0 秒")
-                child.setData(0, Qt.ItemDataRole.UserRole, ("section", unit_no, sec_no, complete, visible))
-
-                if visible:
-                    child.setFlags(child.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-                    if restore_secs is not None:
-                        want_check = sec_no in restore_secs
+                    if visible:
+                        child.setFlags(child.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+                        if restore_secs is not None:
+                            want_check = sec_no in restore_secs
+                        else:
+                            want_check = auto_todo and not complete
+                        child.setCheckState(0, Qt.CheckState.Checked if want_check else Qt.CheckState.Unchecked)
+                        if want_check:
+                            has_checked_child = True
+                        child.setForeground(1, QBrush(QColor("#059669" if complete else "#DC2626")))
                     else:
-                        want_check = auto_todo and not complete
-                    child.setCheckState(0, Qt.CheckState.Checked if want_check else Qt.CheckState.Unchecked)
-                    if want_check:
-                        has_checked_child = True
-                    child.setForeground(1, QBrush(QColor("#059669" if complete else "#DC2626")))
-                else:
-                    child.setFlags(child.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
-                    gray = QBrush(QColor("#94A3B8"))
-                    child.setForeground(0, gray)
-                    child.setForeground(1, gray)
-                    child.setForeground(2, gray)
+                        child.setFlags(child.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                        gray = QBrush(QColor("#94A3B8"))
+                        child.setForeground(0, gray)
+                        child.setForeground(1, gray)
+                        child.setForeground(2, gray)
 
-            if auto_todo and not has_checked_child:
-                unit_item.setCheckState(0, Qt.CheckState.Unchecked)
+                if auto_todo and not has_checked_child:
+                    unit_item.setCheckState(0, Qt.CheckState.Unchecked)
         finally:
             self._tree_syncing = False
 
@@ -2130,6 +2207,7 @@ class MainWindow(QMainWindow):
     # =========================================================================
 
     def _update_controls_state(self) -> None:
+        has_courses_list = self.session is not None and len(self.courses) > 0
         has_course = self.session is not None and len(self.units) > 0
         has_hw = self.session is not None and len(self.hw_tasks) > 0
         can_start = (has_hw if self._work_scope == "homework" else has_course) and not self._running
@@ -2141,7 +2219,7 @@ class MainWindow(QMainWindow):
         self.mode_seg.setEnabled(not self._running)
         self.scope_seg.setEnabled(not self._running)
         self.quick_preset_combo.setEnabled(not self._running)
-        self.course_combo.setEnabled(has_course and not self._running)
+        self.course_combo.setEnabled(has_courses_list and not self._running)
         self.refresh_btn.setEnabled(self.session is not None and not self._running)
 
         self.all_units_sw.setEnabled(has_course and not self._running)
@@ -2549,6 +2627,7 @@ class MainWindow(QMainWindow):
                 return
             self.controller.request_stop()
 
+        self._keepalive_timer.stop()
         self._session_epoch += 1
         self._course_epoch += 1
         self._clear_section_queue()
@@ -2560,6 +2639,10 @@ class MainWindow(QMainWindow):
         for worker in list(self._active_workers):
             if worker.isRunning():
                 worker.wait(3000)
+
+        if self.session is not None and hasattr(self.session, "close"):
+            self.session.close()
+            self.session = None
 
         self._persist_settings()
         super().closeEvent(event)

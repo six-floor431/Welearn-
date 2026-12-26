@@ -18,35 +18,14 @@ from behavior import (
     parse_cmi_seconds,
 )
 from welearn_accuracy import AJAX_URL, build_sco_payload
-from welearn_common import WelearnError
+from welearn_common import SessionExpiredError, WelearnError
 
 
 def _default_log(msg: str) -> None:
     print(msg)
 
 
-def _response_ret_ok(resp: Any, allow_empty: bool = False) -> bool:
-    """兼容 JSON 与文本格式判断 /Ajax/SCO.aspx 返回是否 ret=0。"""
-    text = str(getattr(resp, "text", "") or "").strip()
-    if not text:
-        try:
-            data = resp.json()
-            if isinstance(data, dict) and "ret" in data:
-                return data.get("ret") in (0, "0")
-        except Exception:
-            pass
-        return allow_empty
-    try:
-        data = resp.json()
-        if isinstance(data, dict) and "ret" in data:
-            return data.get("ret") in (0, "0")
-    except Exception:
-        pass
-    if '"ret":0' in text or '"ret": 0' in text:
-        return True
-    if '"ret"' in text:
-        return False
-    return allow_empty
+_response_ret_ok = welearn_common.response_ret_ok
 
 
 class HomeworkTask:
@@ -179,6 +158,8 @@ class HomeworkTask:
             if items is None:
                 try:
                     items = self.fetch_task_items(task)
+                except SessionExpiredError:
+                    raise
                 except WelearnError as e:
                     if self._stopped():
                         break
@@ -274,7 +255,7 @@ class HomeworkTask:
         total_count = len(queue)
         if total_count == 0:
             self.on_log(
-                "[提示] 当前勾选的作业中没有可自动执行的教材 SCORM 练习条目（独立考试试卷、主观写作、口语录音、讨论发帖、附件上传及外链任务不支持自动完成，需前往网页端手动完成）。"
+                "[提示] 当前勾选的作业中暂无可执行的练习条目，可点击右上角「刷新作业」或「网页打开」确认作业状态。"
             )
         else:
             mode_cn = {"accuracy": "作业完成+正确率", "time": "作业时长补录", "combo": "作业全流程(时长+完成)"}[sub_mode]
@@ -411,6 +392,17 @@ class HomeworkTask:
                             way2_failed += 1
                         processed_active += 1
                         errors.append(f"{task_title}: {ext_res.get('message', '执行未完成')}")
+                except SessionExpiredError as e:
+                    extended_failed += 1
+                    if sub_mode == "time":
+                        time_failed += 1
+                    else:
+                        way1_failed += 1
+                        way2_failed += 1
+                    processed_active += 1
+                    errors.append(f"{task_title}: {e}")
+                    self.on_log(f"[错误] {e}，已安全停止后续作业队列")
+                    break
                 except WelearnError as e:
                     if self._stopped():
                         self.on_log(f"[停止] 已中断扩展作业处理: {task_title}")
@@ -552,9 +544,13 @@ class HomeworkTask:
 
                 if sub_mode == "time":
                     info_resp = self._post_ajax({**common_data, "action": "getscoinfo_v7"}, sco_headers)
+                    if welearn_common.is_session_expired_response(info_resp):
+                        raise SessionExpiredError("登录会话已过期，请重新登录")
                     if "学习数据不正确" in (getattr(info_resp, "text", "") or ""):
                         self._post_ajax({**common_data, "action": "startsco160928"}, sco_headers)
                         info_resp = self._post_ajax({**common_data, "action": "getscoinfo_v7"}, sco_headers)
+                        if welearn_common.is_session_expired_response(info_resp):
+                            raise SessionExpiredError("登录会话已过期，请重新登录")
                         if "学习数据不正确" in (getattr(info_resp, "text", "") or ""):
                             time_failed += 1
                             processed_active += 1
@@ -585,7 +581,9 @@ class HomeworkTask:
                                 sco_headers,
                             )
                 else:
-                    self._post_ajax({**common_data, "action": "startsco160928"}, sco_headers)
+                    start_resp = self._post_ajax({**common_data, "action": "startsco160928"}, sco_headers)
+                    if welearn_common.is_session_expired_response(start_resp):
+                        raise SessionExpiredError("登录会话已过期，请重新登录")
                     if need_hb:
                         try:
                             info_resp = self._post_ajax({**common_data, "action": "getscoinfo_v7"}, sco_headers)
@@ -744,6 +742,8 @@ class HomeworkTask:
                         },
                         sco_headers,
                     )
+                    if welearn_common.is_session_expired_response(r_save):
+                        raise SessionExpiredError("登录会话已过期，请重新登录")
                     save_ok = _response_ret_ok(r_save, allow_empty=True)
                     if save_ok:
                         time_succeed += 1
@@ -798,6 +798,8 @@ class HomeworkTask:
                         },
                         sco_headers,
                     )
+                    if welearn_common.is_session_expired_response(r1):
+                        raise SessionExpiredError("登录会话已过期，请重新登录")
                     w1 = _response_ret_ok(r1)
                     way1_succeed += 1 if w1 else 0
                     way1_failed += 0 if w1 else 1
@@ -819,6 +821,8 @@ class HomeworkTask:
                         },
                         sco_headers,
                     )
+                    if welearn_common.is_session_expired_response(r2):
+                        raise SessionExpiredError("登录会话已过期，请重新登录")
                     w2 = _response_ret_ok(r2)
                     way2_succeed += 1 if w2 else 0
                     way2_failed += 0 if w2 else 1
@@ -827,6 +831,16 @@ class HomeworkTask:
                         f"[交卷] 作业「{task_title} / {loc}」| 正确率 {crate:>3}% | 停留 {actual_sec}s | "
                         f"方式1:{'成功' if w1 else '失败'} / 方式2:{'成功' if w2 else '失败'}"
                     )
+            except SessionExpiredError as e:
+                if sub_mode == "time":
+                    time_failed += 1
+                else:
+                    way1_failed += 1
+                    way2_failed += 1
+                processed_active += 1
+                errors.append(f"{task_title}/{loc}: {e}")
+                self.on_log(f"[错误] {e}，已安全停止后续作业队列")
+                break
             except WelearnError as e:
                 if self._stopped():
                     self.on_log(f"[停止] 已中断作业处理: {loc}")

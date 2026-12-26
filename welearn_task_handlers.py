@@ -389,8 +389,8 @@ def encode_multipart_form(
 def _check_submit_response(resp: Any) -> Tuple[bool, str]:
     status_code = int(getattr(resp, "status_code", 200) or 200)
     text = str(getattr(resp, "text", "") or "")
-    if "prelogin.aspx" in text or "loginSSO" in text:
-        raise WelearnError("登录会话已过期，请重新登录")
+    if welearn_common.is_session_expired_response(resp):
+        raise welearn_common.SessionExpiredError("登录会话已过期，请重新登录")
     anti = welearn_common.detect_anti_cheat_or_captcha(text)
     if anti:
         return False, f"触发强制人机校验/监考({anti})，需前往网页端手动完成"
@@ -596,8 +596,8 @@ def execute_extended_task(
     )
     html_text = str(getattr(resp, "text", "") or "")
     status_code = int(getattr(resp, "status_code", 200) or 200)
-    if is_internal and ("prelogin.aspx" in html_text or "loginSSO" in html_text):
-        raise WelearnError("登录会话已过期，请重新登录")
+    if is_internal and welearn_common.is_session_expired_response(resp):
+        raise welearn_common.SessionExpiredError("登录会话已过期，请重新登录")
     if status_code >= 400:
         return {"ok": False, "skipped": False, "blocked_by_captcha": False, "elapsed": 0,
                 "message": f"任务页面打开失败(HTTP {status_code})", "draft_path": ""}

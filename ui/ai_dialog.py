@@ -179,3 +179,22 @@ class AIConfigDialog(QDialog):
         else:
             self.status_lbl.setStyleSheet("color: #DC2626; font-size: 12px;")
             self.status_lbl.setText(f"测试失败: {msg}")
+
+    def _stop_test_worker(self) -> None:
+        worker = self._test_worker
+        self._test_worker = None
+        if worker is not None:
+            try:
+                worker.finished_test.disconnect(self._on_test_finished)
+            except Exception:
+                pass
+            if worker.isRunning():
+                worker.wait(3000)
+
+    def done(self, r: int) -> None:
+        self._stop_test_worker()
+        super().done(r)
+
+    def closeEvent(self, event) -> None:
+        self._stop_test_worker()
+        super().closeEvent(event)

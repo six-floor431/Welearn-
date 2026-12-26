@@ -101,3 +101,48 @@ class TestSerialExecutionAndBehavior:
         task = welearn_time.TimeTask("u", "p", on_log=lambda m: None)
         with pytest.raises(ValueError):
             task.run(0, 30, sections=1)
+
+    def test_missing_cmi_subkeys_do_not_crash(self):
+        """cmi 字段不完整（缺 score/progress_measure/session_time）时不得触发 KeyError。"""
+        fake = FakeSession()
+        fake.routes["https://welearn.sflep.com/Ajax/SCO.aspx"] = FakeResponse(
+            json_data={"comment": json.dumps({"cmi": {"completion_status": "incomplete"}})}
+        )
+        chapters = [{"id": 201, "location": "PartialCmi", "learntime": 0, "isvisible": "true"}]
+        task = make_task(fake, chapters)
+        result = task.run(1, 1)
+        assert result["succeed"] == 1
+        assert result["failed"] == 0
+
+    def test_savesco_rejection_counts_as_failure_not_success(self):
+        """savescoinfo160928 返回非 0 ret 时必须记为失败而非虚假成功。"""
+        fake = FakeSession()
+
+        def handler(_m, _u, data, _p, _h):
+            if data and data.get("action") == "savescoinfo160928":
+                return FakeResponse(json_data={"ret": 1, "mess": "保存被拒"})
+            return ok_ajax_response()
+
+        fake.routes["https://welearn.sflep.com/Ajax/SCO.aspx"] = handler
+        chapters = [{"id": 202, "location": "RejectedSave", "learntime": 0, "isvisible": "true"}]
+        task = make_task(fake, chapters)
+        result = task.run(1, 1)
+        assert result["succeed"] == 0
+        assert result["failed"] == 1
+
+    def test_session_expired_breaks_loop_early(self):
+        """接口返回 ret=1002（会话失效且无法续期）时立即止损，不再空耗后续章节。"""
+        fake = FakeSession()
+        fake.routes["https://welearn.sflep.com/Ajax/SCO.aspx"] = FakeResponse(
+            json_data={"ret": 1002, "mess": "未获得进行此项操作的权限"}
+        )
+        chapters = [
+            {"id": 301, "location": "Ch1", "learntime": 0, "isvisible": "true"},
+            {"id": 302, "location": "Ch2", "learntime": 0, "isvisible": "true"},
+        ]
+        task = make_task(fake, chapters)
+        result = task.run(0, 1)
+        assert result["failed"] == 1
+        assert result["succeed"] == 0
+        sco_ids = [r[2]["scoid"] for r in fake.requests if r[2] and "scoid" in r[2]]
+        assert 302 not in sco_ids

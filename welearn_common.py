@@ -24,7 +24,22 @@ ESSAY_PAGE_URL = "https://welearn.sflep.com/student/Essay.aspx"
 ESSAY_AJAX_URL = "https://welearn.sflep.com/ajax/Essay.aspx"
 TEST_URL = "https://welearn.sflep.com/test/Test.aspx"
 SCHOOL_TEST_URL = "https://welearn.sflep.com/test/SchoolTest.aspx"
-DEFAULT_TIMEOUT_SECONDS = 20
+DEFAULT_TIMEOUT_SECONDS = 25
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
+DEFAULT_BROWSER_HEADERS: Dict[str, str] = {
+    "User-Agent": BROWSER_USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "sec-ch-ua": '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+}
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_AUTO_RELOGIN_COOLDOWN_SEC = 8.0
 
 TASK_CATEGORY_LABELS: Dict[str, str] = {
     "sco": "教材练习",
@@ -45,24 +60,247 @@ class WelearnError(Exception):
     """业务流程异常(响应异常、空课程列表、任务被停止等)。"""
 
 
+class SessionExpiredError(WelearnError):
+    """登录会话确实已失效或被平台踢出，需要重新认证。"""
+
+
+def _noop(_msg: str) -> None:
+    pass
+
+
+def _upgrade_welearn_https(url: str) -> str:
+    """防止站内 http://welearn.sflep.com 降级重定向导致 Secure 认证 Cookie 丢失。"""
+    if not url:
+        return url
+    low = url.lower()
+    if low.startswith("http://welearn.sflep.com"):
+        return "https://" + url[len("http://"):]
+    if low.startswith("http://sso.sflep.com"):
+        return "https://" + url[len("http://"):]
+    return url
+
+
+def _is_login_redirect_location(loc: Optional[str]) -> bool:
+    if not loc:
+        return False
+    low = str(loc).lower()
+    return any(
+        k in low
+        for k in (
+            "/user/prelogin.aspx",
+            "prelogin.aspx",
+            "sso.sflep.com/idsvr/account/login",
+            "sso.sflep.com/idsvr/connect/authorize",
+        )
+    )
+
+
+def is_session_expired_response(response: Any) -> bool:
+    """精准判定服务端响应是否真正表示「未登录 / 会话已过期」。
+
+    关键原则：WE Learn 正常已登录页面母版自带 `function loginSSO()` 与 `/user/prelogin.aspx` 链接，
+    绝不能对完整业务 HTML 页面做宽泛子串误判；仅匹配真正的登录重定向、极短重定向脚本或权限拒绝 JSON。
+    """
+    if response is None:
+        return False
+
+    status_code = int(getattr(response, "status_code", 200) or 200)
+    headers = getattr(response, "headers", None)
+    if status_code in _REDIRECT_STATUS_CODES:
+        loc = _get_header_ci(headers, "Location")
+        if _is_login_redirect_location(loc):
+            return True
+
+    text = str(getattr(response, "text", "") or "")
+    stripped = text.lstrip("\ufeff").strip()
+
+    # 1. AJAX JSON 明确的未授权/失效错误码（同时兼容 UTF-8 BOM 及仅提供 .json() 的响应对象）
+    if not stripped or stripped.startswith("{"):
+        try:
+            data = response.json()
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            ret = data.get("ret")
+            mess = str(data.get("mess") or data.get("msg") or "")
+            if str(ret) == "1002":
+                return True
+            if any(k in mess for k in ("未获得进行此项操作的权限", "未登录", "登录已过期", "会话已过期", "请重新登录")):
+                return True
+        if not stripped or stripped.startswith("{"):
+            return False
+
+    # 2. WE Learn 真实会话过期只返回 ~140~320 字节的裸 <script> 跳转片段，不含完整页面骨架
+    if len(stripped) > 1600:
+        return False
+
+    low = stripped.lower()
+    if any(marker in low for marker in ("<body", "<table", "<form", "action=gettasklist", "courseunits")):
+        return False
+
+    # 典型格式: <script type='text/javascript'>if(this==top) location.href='/user/prelogin.aspx?...'; else top.loginSSO();</script>
+    if "prelogin.aspx" in low and ("location.href" in low or "window.location" in low or "top.location" in low):
+        return True
+    if "if(this==top)" in low and "loginsso" in low:
+        return True
+    if re.fullmatch(
+        r"<script[^>]*>\s*(?:top\.|window\.)?loginsso\s*\(\s*\)\s*;?\s*</script>",
+        stripped,
+        re.I | re.S,
+    ):
+        return True
+    if "alert('登录失败" in stripped or 'alert("登录失败' in stripped:
+        return True
+    return False
+
+
+def response_ret_ok(resp: Any, allow_empty: bool = False) -> bool:
+    """统一判断 /Ajax/SCO.aspx 等接口是否返回 ret=0，兼容 JSON 与文本格式。"""
+    if resp is None:
+        return False
+    text = str(getattr(resp, "text", "") or "").strip()
+    if not text:
+        try:
+            data = resp.json()
+            if isinstance(data, dict) and "ret" in data:
+                return data.get("ret") in (0, "0")
+        except Exception:
+            pass
+        return allow_empty
+    try:
+        data = resp.json()
+        if isinstance(data, dict) and "ret" in data:
+            return data.get("ret") in (0, "0")
+    except Exception:
+        pass
+    if '"ret":0' in text or '"ret": 0' in text:
+        return True
+    if '"ret"' in text:
+        return False
+    return allow_empty
+
+
 class ThreadSafeSession:
-    """为底层会话对象提供线程安全访问保护与默认超时，防止并发读写竞态。"""
+    """线程安全 HTTP 会话包装：默认带真实浏览器头、安全重定向跟随与单飞自动续期。"""
 
     def __init__(self, inner: Any, timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS):
         self._inner = inner
         self._lock = threading.RLock()
+        self._relogin_lock = threading.Lock()
         self._timeout = timeout_seconds
+        self._cred_user: str = ""
+        self._cred_pwd: str = ""
+        self._last_relogin_at: float = 0.0
+        self._relogin_count: int = 0
+
+    def bind_credentials(self, user: str, pwd: str) -> None:
+        with self._lock:
+            self._cred_user = str(user or "")
+            self._cred_pwd = str(pwd or "")
+
+    def clear_credentials(self) -> None:
+        with self._lock:
+            self._cred_user = ""
+            self._cred_pwd = ""
+
+    def can_auto_relogin(self) -> bool:
+        return bool(self._cred_user and self._cred_pwd)
+
+    def try_auto_relogin(
+        self,
+        *,
+        on_log: Callable[[str], None] = _noop,
+        stop_event: Optional[threading.Event] = None,
+    ) -> bool:
+        """加锁单飞自动续期：短时间内多个请求同时失效时仅重登一次，避免重复撞登录接口。"""
+        if not self.can_auto_relogin():
+            return False
+        if stop_event is not None and stop_event.is_set():
+            return False
+
+        entered_at = time.monotonic()
+        with self._relogin_lock:
+            if stop_event is not None and stop_event.is_set():
+                return False
+            # 若刚在等待锁期间已被其他线程续期成功，直接复用新会话
+            if self._last_relogin_at > entered_at:
+                return True
+            if self._last_relogin_at > 0 and (time.monotonic() - self._last_relogin_at) < _AUTO_RELOGIN_COOLDOWN_SEC:
+                return False
+            user, pwd = self._cred_user, self._cred_pwd
+            if not user or not pwd:
+                return False
+            on_log("[会话] 检测到登录态失效，正在自动重新认证续期...")
+            try:
+                login(self, user, pwd, on_log=on_log, stop_event=stop_event)
+                self._last_relogin_at = time.monotonic()
+                self._relogin_count += 1
+                on_log("[会话] 自动续期成功，继续执行当前操作。")
+                return True
+            except Exception as e:
+                on_log(f"[警告] 自动续期失败({e})，请重新登录。")
+                return False
+
+    def close(self) -> None:
+        self.clear_credentials()
+        with self._lock:
+            close_fn = getattr(self._inner, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def _raw_call(self, method_name: str, url: str, **kwargs):
+        fn = getattr(self._inner, method_name)
+        is_tls = isinstance(self._inner, tls_client.Session)
+        if is_tls and "timeout_seconds" not in kwargs and "timeout" not in kwargs:
+            kwargs["timeout_seconds"] = self._timeout
+        try:
+            return fn(url, **kwargs)
+        except TypeError:
+            kwargs.pop("timeout_seconds", None)
+            return fn(url, **kwargs)
 
     def _call(self, method_name: str, url: str, **kwargs):
         with self._lock:
-            fn = getattr(self._inner, method_name)
-            try:
-                if "timeout_seconds" not in kwargs and isinstance(self._inner, tls_client.Session):
-                    kwargs["timeout_seconds"] = self._timeout
-                return fn(url, **kwargs)
-            except TypeError:
-                kwargs.pop("timeout_seconds", None)
-                return fn(url, **kwargs)
+            # 默认安全跟随非登录页重定向，避免 301/302 空壳导致页面解析失败，且遇到登录页立即止步
+            explicit_redirect = "allow_redirects" in kwargs
+            want_follow = bool(kwargs.get("allow_redirects")) if explicit_redirect else True
+
+            if not want_follow:
+                return self._raw_call(method_name, url, **kwargs)
+
+            call_kw = dict(kwargs)
+            call_kw["allow_redirects"] = False
+            cur_method = method_name.lower()
+            cur_url = _upgrade_welearn_https(url)
+
+            for _hop in range(10):
+                resp = self._raw_call(cur_method, cur_url, **call_kw)
+                status = int(getattr(resp, "status_code", 200) or 200)
+                if status not in _REDIRECT_STATUS_CODES:
+                    return resp
+                loc = _get_header_ci(getattr(resp, "headers", None), "Location")
+                if not loc:
+                    return resp
+                # 一旦服务端重定向到登录页，立即停止跟随，防止冲毁当前 Cookie 并交由上层精准续期
+                if _is_login_redirect_location(loc):
+                    return resp
+                next_url = _upgrade_welearn_https(urljoin(cur_url, str(loc)))
+                if status == 303 or (status in (301, 302) and cur_method == "post"):
+                    cur_method = "get"
+                    call_kw.pop("data", None)
+                    call_kw.pop("json", None)
+                    call_kw.pop("files", None)
+                    hdrs = dict(call_kw.get("headers") or {})
+                    for h in list(hdrs.keys()):
+                        if h.lower() in ("content-type", "content-length"):
+                            hdrs.pop(h, None)
+                    call_kw["headers"] = hdrs
+                call_kw.pop("params", None)
+                cur_url = next_url
+            return resp
 
     def get(self, url: str, **kwargs):
         return self._call("get", url, **kwargs)
@@ -76,6 +314,7 @@ class ThreadSafeSession:
 
 def new_session() -> ThreadSafeSession:
     raw = tls_client.Session(client_identifier="chrome_120", debug=False)
+    raw.headers.update(DEFAULT_BROWSER_HEADERS)
     return ThreadSafeSession(raw)
 
 
@@ -127,10 +366,6 @@ def parse_numeric_param(
     return val
 
 
-def _noop(_msg: str) -> None:
-    pass
-
-
 def _sleep_cancelable(seconds: float, stop_event: Optional[threading.Event]) -> bool:
     if seconds <= 0:
         return not (stop_event and stop_event.is_set())
@@ -151,16 +386,32 @@ def request_with_retry(
     backoff: float = 1.0,
     stop_event: Optional[threading.Event] = None,
     on_log: Callable[[str], None] = _noop,
+    auto_relogin: bool = True,
     **kwargs,
 ):
-    """带指数退避与停止响应的健壮网络请求封装，避免单次校园网抖动导致任务中断。"""
+    """带指数退避、停止响应与会话失效单飞自动续期的健壮网络请求封装。"""
     last_exc: Optional[Exception] = None
     fn = session.get if method.upper() == "GET" else session.post
+    relogged_once = False
+    is_welearn = "welearn.sflep.com" in str(url).lower()
+
     for attempt in range(1, max(1, retries) + 1):
         if stop_event is not None and stop_event.is_set():
             raise WelearnError("已停止")
         try:
-            return fn(url, **kwargs)
+            resp = fn(url, **kwargs)
+            if (
+                auto_relogin
+                and not relogged_once
+                and is_welearn
+                and "prelogin.aspx" not in str(url).lower()
+                and is_session_expired_response(resp)
+                and hasattr(session, "try_auto_relogin")
+                and session.try_auto_relogin(on_log=on_log, stop_event=stop_event)
+            ):
+                relogged_once = True
+                resp = fn(url, **kwargs)
+            return resp
         except (LoginError, WelearnError):
             raise
         except Exception as e:
@@ -219,17 +470,18 @@ def login(
     on_log: Callable[[str], None] = _noop,
     stop_event: Optional[threading.Event] = None,
 ) -> None:
-    """在指定会话上完成登录认证; 密码错误抛 LoginError，任务停止抛 WelearnError。"""
+    """在指定会话上完成全 HTTPS 登录认证并绑定自动续期凭据; 密码错误抛 LoginError。"""
     if stop_event is not None and stop_event.is_set():
         raise WelearnError("已停止")
     try:
         response = request_with_retry(
             session,
             "GET",
-            "https://welearn.sflep.com/user/prelogin.aspx?loginret=http://welearn.sflep.com/user/loginredirect.aspx",
+            "https://welearn.sflep.com/user/prelogin.aspx?loginret=https://welearn.sflep.com/user/loginredirect.aspx",
             stop_event=stop_event,
             on_log=on_log,
             allow_redirects=False,
+            auto_relogin=False,
         )
         rurl = _get_header_ci(response.headers, "Location")
         if not rurl:
@@ -242,6 +494,7 @@ def login(
         if not code_challenge or not state:
             raise LoginError("预登录参数解析失败，平台登录协议可能已变更")
 
+        # 默认由预登录参数构造 rturl；若 sso 授权入口可访问则优先提取服务端下发的真实 ReturnUrl 并拿 sso Cookie
         rturl = (
             f"/connect/authorize/callback?client_id=welearn_web"
             f"&redirect_uri=https%3A%2F%2Fwelearn.sflep.com%2Fsignin-sflep"
@@ -249,6 +502,22 @@ def login(
             f"&code_challenge={code_challenge}&code_challenge_method=S256"
             f"&state={state}&x-client-SKU=ID_NET472&x-client-ver=6.32.1.0"
         )
+        if isinstance(session, ThreadSafeSession):
+            try:
+                auth_resp = session.get(rurl, allow_redirects=False)
+                auth_loc = _get_header_ci(getattr(auth_resp, "headers", None), "Location")
+                if auth_loc:
+                    qs_auth = parse_qs(urlparse(str(auth_loc)).query)
+                    ret_list = qs_auth.get("ReturnUrl") or qs_auth.get("returnUrl") or []
+                    if ret_list and ret_list[0].strip():
+                        cand = ret_list[0].strip()
+                        if cand.startswith("/idsvr/"):
+                            cand = cand[len("/idsvr"):]
+                        if "code_challenge=" in cand and "state=" in cand:
+                            rturl = cand
+            except Exception:
+                pass
+
         on_log("正在验证账号并建立学习会话...")
 
         max_attempts = 5
@@ -268,8 +537,15 @@ def login(
                 "POST",
                 "https://sso.sflep.com/idsvr/account/login",
                 data=form_data,
+                headers={
+                    "Origin": "https://sso.sflep.com",
+                    "Referer": "https://sso.sflep.com/idsvr/transfer.html",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
                 stop_event=stop_event,
                 on_log=on_log,
+                allow_redirects=False,
+                auto_relogin=False,
             )
             try:
                 rt_json = response.json()
@@ -278,7 +554,6 @@ def login(
 
             code = rt_json.get("code", -1)
             if code == -1:
-                # 极少数跨边界时钟偏差重试并再次校准 Date 头
                 clock_offset_ms = _compute_server_clock_offset_ms(response.headers) or clock_offset_ms
                 if attempt >= max_attempts:
                     msg = rt_json.get("msg") or "认证参数校验未通过"
@@ -307,6 +582,7 @@ def login(
             for _hop in range(15):
                 if stop_event is not None and stop_event.is_set():
                     raise WelearnError("已停止")
+                next_url = _upgrade_welearn_https(next_url)
                 resp = request_with_retry(
                     session,
                     "GET",
@@ -314,15 +590,18 @@ def login(
                     stop_event=stop_event,
                     on_log=on_log,
                     allow_redirects=False,
+                    auto_relogin=False,
                 )
-                if resp.status_code in (301, 302, 303, 307, 308):
+                if resp.status_code in _REDIRECT_STATUS_CODES:
                     loc = _get_header_ci(resp.headers, "Location")
                     if not loc:
                         break
-                    next_url = urljoin(next_url, loc)
+                    next_url = _upgrade_welearn_https(urljoin(next_url, str(loc)))
                 else:
                     break
 
+            if hasattr(session, "bind_credentials"):
+                session.bind_credentials(user, pwd)
             on_log("登录成功，已获取学习会话")
             return
     except (LoginError, WelearnError):
@@ -331,14 +610,48 @@ def login(
         raise LoginError(f"登录请求异常: {e}")
 
 
-def fetch_courses(session, stop_event: Optional[threading.Event] = None) -> List[dict]:
+def keep_session_alive(session, stop_event: Optional[threading.Event] = None) -> bool:
+    """轻量保活探针：周期性刷新 WE Learn 会话滑窗，失效时触发单飞自动续期。"""
+    resp = request_with_retry(
+        session,
+        "GET",
+        "https://welearn.sflep.com/ajax/authCourse.aspx?action=gmc",
+        params={"nocache": f"{time.time():.6f}"},
+        headers={
+            "Referer": "https://welearn.sflep.com/student/index.aspx",
+            "X-Requested-With": "XMLHttpRequest",
+        },
+        stop_event=stop_event,
+        retries=2,
+        auto_relogin=True,
+    )
+    if is_session_expired_response(resp):
+        return False
+    try:
+        data = resp.json()
+        return isinstance(data, dict) and ("clist" in data or data.get("ret") in (0, "0"))
+    except Exception:
+        return False
+
+
+def fetch_courses(
+    session,
+    stop_event: Optional[threading.Event] = None,
+    on_log: Callable[[str], None] = _noop,
+) -> List[dict]:
     response = request_with_retry(
         session,
         "GET",
         "https://welearn.sflep.com/ajax/authCourse.aspx?action=gmc",
-        headers={"Referer": "https://welearn.sflep.com/2019/student/index.aspx"},
+        headers={
+            "Referer": "https://welearn.sflep.com/student/index.aspx",
+            "X-Requested-With": "XMLHttpRequest",
+        },
         stop_event=stop_event,
+        on_log=on_log,
     )
+    if is_session_expired_response(response):
+        raise SessionExpiredError("登录会话已过期，请重新登录")
     try:
         clist = response.json().get("clist", [])
     except Exception as e:
@@ -356,9 +669,9 @@ def get_course_ids(session, cid: str, stop_event: Optional[threading.Event] = No
         headers={"Referer": "https://welearn.sflep.com/student/index.aspx"},
         stop_event=stop_event,
     )
+    if is_session_expired_response(response):
+        raise SessionExpiredError("登录会话已过期，请重新登录")
     text = response.text or ""
-    if "prelogin.aspx" in text or "loginSSO" in text:
-        raise WelearnError("登录会话已过期，请重新登录")
 
     uid = ""
     classid = ""
@@ -369,7 +682,7 @@ def get_course_ids(session, cid: str, stop_event: Optional[threading.Event] = No
     if class_m:
         classid = class_m.group(1).strip()
 
-    # 兼容直接从课程页 LoadTask 脚本参数兜底提取
+    # 兜底 1: 从 LoadTask / StudyStat 脚本参数提取
     if not uid or not classid:
         task_m = re.search(
             r"action=gettasklist[^'\"\s]*?classid=([^&'\"\s]+)[^'\"\s]*?uid=([^&'\"\s]+)",
@@ -389,6 +702,28 @@ def get_course_ids(session, cid: str, stop_event: Optional[threading.Event] = No
                 uid = uid or task_m2.group(1).strip()
                 classid = classid or task_m2.group(2).strip()
 
+    # 兜底 2: JS 变量赋值或 URL 查询串写法 (var uid = 123 / uid=123&classid=456 / hidden input)
+    if not uid:
+        for pat in (
+            r"\buid\s*[:=]\s*['\"]?(\d+)['\"]?",
+            r"id=['\"](?:hid_?)?uid['\"][^>]*value=['\"](\d+)['\"]",
+        ):
+            m = re.search(pat, text, re.I)
+            if m:
+                uid = m.group(1).strip()
+                break
+    if not classid:
+        for pat in (
+            r"\bclassid\s*[:=]\s*['\"]?([A-Za-z0-9_-]+)['\"]?",
+            r"id=['\"](?:hid_?)?classid['\"][^>]*value=['\"]([A-Za-z0-9_-]+)['\"]",
+        ):
+            m = re.search(pat, text, re.I)
+            if m:
+                cand = m.group(1).strip()
+                if cand.lower() not in ("null", "undefined", "classid", "true", "false"):
+                    classid = cand
+                    break
+
     if not uid or not classid:
         raise WelearnError("解析课程信息失败，请重新登录或刷新课程")
     return uid, classid
@@ -400,9 +735,14 @@ def fetch_units(session, cid: str, uid: str, stop_event: Optional[threading.Even
         "GET",
         "https://welearn.sflep.com/ajax/StudyStat.aspx",
         params={"action": "courseunits", "cid": cid, "uid": uid},
-        headers={"Referer": "https://welearn.sflep.com/2019/student/course_info.aspx"},
+        headers={
+            "Referer": f"https://welearn.sflep.com/student/course_info.aspx?cid={cid}",
+            "X-Requested-With": "XMLHttpRequest",
+        },
         stop_event=stop_event,
     )
+    if is_session_expired_response(response):
+        raise SessionExpiredError("登录会话已过期，请重新登录")
     try:
         return response.json()["info"]
     except Exception as e:
@@ -481,9 +821,14 @@ def fetch_sections(
         session,
         "GET",
         f"https://welearn.sflep.com/ajax/StudyStat.aspx?action=scoLeaves&cid={cid}&uid={uid}&unitidx={unitidx}&classid={classid}",
-        headers={"Referer": f"https://welearn.sflep.com/2019/student/course_info.aspx?cid={cid}"},
+        headers={
+            "Referer": f"https://welearn.sflep.com/student/course_info.aspx?cid={cid}",
+            "X-Requested-With": "XMLHttpRequest",
+        },
         stop_event=stop_event,
     )
+    if is_session_expired_response(response):
+        raise SessionExpiredError("登录会话已过期，请重新登录")
     if "异常" in response.text or "出错了" in response.text:
         raise WelearnError("单元不存在或已到达末尾")
     try:
@@ -732,9 +1077,12 @@ def fetch_tasks(
             on_log=on_log,
         )
         raw_text = getattr(response, "text", "") or ""
-        if "prelogin.aspx" in raw_text or "loginSSO" in raw_text:
-            raise WelearnError("登录会话已过期，请重新登录")
+        if is_session_expired_response(response):
+            raise SessionExpiredError("登录会话已过期，请重新登录")
         if raw_text and raw_text in seen_pages:
+            # 兼容服务端 1-based 分页：若 pi=1 与 pi=0 相同且尚未拉满总数，继续探测 pi=2
+            if page_index == 1 and offset > 0:
+                continue
             break
         seen_pages.add(raw_text)
 
@@ -755,6 +1103,7 @@ def fetch_tasks(
         if not isinstance(rows, list):
             raise WelearnError("作业任务列表数据结构异常")
 
+        added_this_page = 0
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -766,8 +1115,9 @@ def fetch_tasks(
                 continue
             seen_ids.add(dedup_key)
             tasks.append(item)
+            added_this_page += 1
 
-        offset += len(rows)
+        offset += added_this_page
         total = data.get("count")
         try:
             total_int = int(total) if total is not None else len(rows)
@@ -775,6 +1125,8 @@ def fetch_tasks(
             total_int = len(rows)
 
         if not rows or offset >= total_int or len(rows) < page_size:
+            break
+        if added_this_page == 0 and page_index > 1:
             break
 
     return tasks
@@ -971,7 +1323,7 @@ def fetch_sco_interactions(
         template_url = f"{base_path}/data/{unit_no}/{file_slug}.html"
         if stop_event is not None and stop_event.is_set():
             return [], ""
-        tpl_resp = session.get(template_url, headers={"Referer": ref})
+        tpl_resp = session.get(template_url, headers={"Referer": ref}, allow_redirects=True)
         if getattr(tpl_resp, "status_code", 200) != 200:
             return [], ""
         html_text = getattr(tpl_resp, "text", "") or ""
@@ -1037,9 +1389,9 @@ def fetch_task_items(
                 stop_event=stop_event,
                 on_log=on_log,
             )
+            if is_session_expired_response(response):
+                raise SessionExpiredError("登录会话已过期，请重新登录")
             raw_html = getattr(response, "text", "") or ""
-            if "prelogin.aspx" in raw_html or "loginSSO" in raw_html:
-                raise WelearnError("登录会话已过期，请重新登录")
             embedded = parse_task_items_html(raw_html, default_cid=cid_str)
             if embedded:
                 return embedded
@@ -1058,12 +1410,12 @@ def fetch_task_items(
         stop_event=stop_event,
         on_log=on_log,
     )
+    if is_session_expired_response(response):
+        raise SessionExpiredError("登录会话已过期，请重新登录")
     status_code = getattr(response, "status_code", 200)
     if status_code != 200:
         raise WelearnError(f"作业详情页打开失败(HTTP {status_code})")
     raw_html = getattr(response, "text", "") or ""
-    if "prelogin.aspx" in raw_html or "loginSSO" in raw_html:
-        raise WelearnError("登录会话已过期，请重新登录")
 
     items = parse_task_items_html(raw_html, default_cid=cid_str)
     if not items and direct_sco:

@@ -15,7 +15,7 @@ from behavior import (
     format_duration,
     parse_cmi_seconds,
 )
-from welearn_common import LoginError, WelearnError
+from welearn_common import LoginError, SessionExpiredError, WelearnError
 
 AJAX_URL = "https://welearn.sflep.com/Ajax/SCO.aspx"
 
@@ -146,7 +146,7 @@ class AccuracyTask:
     ) -> Tuple[List[Tuple[int, int, dict]], int]:
         """按目标预拉取待处理队列(严格串行规划)。"""
         info_headers = {
-            "Referer": f"https://welearn.sflep.com/2019/student/course_info.aspx?cid={self.cid}",
+            "Referer": f"https://welearn.sflep.com/student/course_info.aspx?cid={self.cid}",
         }
         queue: List[Tuple[int, int, dict]] = []
         sections_found = 0
@@ -161,6 +161,8 @@ class AccuracyTask:
                 stop_event=self.stop_event,
                 on_log=self.on_log,
             )
+            if welearn_common.is_session_expired_response(response):
+                raise SessionExpiredError("登录会话已过期，请重新登录")
             if "异常" in response.text or "出错了" in response.text:
                 return False
 
@@ -332,7 +334,7 @@ class AccuracyTask:
                 self.behavior.answer_dwell_min, self.behavior.answer_dwell_max
             )
             sco_headers = {
-                "Referer": f"https://welearn.sflep.com/Student/StudyCourse.aspx?cid={self.cid}&classid={self.classid}&sco={course['id']}"
+                "Referer": f"https://welearn.sflep.com/student/StudyCourse.aspx?cid={self.cid}&classid={self.classid}&sco={course['id']}"
             }
             self.on_log(
                 f"[进入] {loc} | 拟人作答停留 {dwell_seconds} 秒 | 目标正确率 {crate}%"
@@ -340,7 +342,7 @@ class AccuracyTask:
 
             try:
                 # 1. 打开学习章节
-                self._post_ajax(
+                start_resp = self._post_ajax(
                     {
                         "action": "startsco160928",
                         "cid": self.cid,
@@ -349,6 +351,8 @@ class AccuracyTask:
                     },
                     sco_headers,
                 )
+                if welearn_common.is_session_expired_response(start_resp):
+                    raise SessionExpiredError("登录会话已过期，请重新登录")
 
                 # 2. 模拟真实读题与作答耗时(长停留先初始化票据并附带保活心跳)
                 existing_sec = parse_cmi_seconds(course.get("learntime", 0))
@@ -465,7 +469,9 @@ class AccuracyTask:
                     },
                     sco_headers,
                 )
-                way1_ok = '"ret":0' in response.text
+                if welearn_common.is_session_expired_response(response):
+                    raise SessionExpiredError("登录会话已过期，请重新登录")
+                way1_ok = welearn_common.response_ret_ok(response)
                 if way1_ok:
                     way1_succeed += 1
                 else:
@@ -490,7 +496,9 @@ class AccuracyTask:
                     },
                     sco_headers,
                 )
-                way2_ok = '"ret":0' in response.text
+                if welearn_common.is_session_expired_response(response):
+                    raise SessionExpiredError("登录会话已过期，请重新登录")
+                way2_ok = welearn_common.response_ret_ok(response)
                 if way2_ok:
                     way2_succeed += 1
                 else:
@@ -501,6 +509,13 @@ class AccuracyTask:
                     f"[提交] {loc} | 正确率 {crate:>3}% | 停留 {actual_dwell}s | "
                     f"方式1:{'成功' if way1_ok else '失败'} / 方式2:{'成功' if way2_ok else '失败'}"
                 )
+            except SessionExpiredError as e:
+                way1_failed += 1
+                way2_failed += 1
+                processed_active += 1
+                errors.append(f"{loc}: {e}")
+                self.on_log(f"[错误] {e}，已安全停止后续队列")
+                break
             except WelearnError as e:
                 if self._stopped():
                     self.on_log(f"[停止] 已中断小节处理: {loc}")

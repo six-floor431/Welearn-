@@ -131,3 +131,45 @@ def test_main_window_initializes_cleanly_and_switches_pages(qapp, monkeypatch, t
         assert sel_items == {"101": ["ITEM-2"]}
     finally:
         win.close()
+
+
+def test_course_combo_stays_enabled_on_units_failure_and_queues_never_stall(qapp, monkeypatch, tmp_path):
+    """回归验证: 单元加载失败不锁死切课下拉框；空作业/空单元懒加载不卡死后续排队队列。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    win = MainWindow()
+    try:
+        win.session = object()
+        win.courses = [
+            {"cid": "10", "name": "课程A", "per": 20},
+            {"cid": "20", "name": "课程B", "per": 50},
+        ]
+        win._course_epoch = 7
+        win._on_units_failed(7, "登录会话已过期", silent=False)
+        assert win.course_combo.isEnabled() is True
+        assert win.unit_tree.topLevelItemCount() == 1
+        assert "加载课程单元失败" in win.unit_tree.topLevelItem(0).text(0)
+
+        # 验证空作业条目(如扩展作业/未知作业)回调后仍能继续泵送 _pump_hw_queue
+        win._on_hw_tasks_loaded(7, [
+            {"taskid": "E1", "cid": "10", "title": "期中写作", "kind": "写作", "category": "writing", "completed": False},
+            {"taskid": "E2", "cid": "10", "title": "未知作业", "kind": "其他", "category": "sco", "completed": False},
+            {"taskid": "E3", "cid": "10", "title": "后续作业", "kind": "作业", "category": "sco", "completed": False},
+        ], silent=True)
+        pumped_hw = []
+        monkeypatch.setattr(win, "_pump_hw_queue", lambda: pumped_hw.append(True))
+        win._on_hw_items_loaded(7, "E1", [])
+        win._on_hw_items_loaded(7, "E2", [])
+        assert len(pumped_hw) == 2
+
+        # 验证空单元小节回调后仍能继续泵送 _pump_section_queue
+        win.units = [
+            {"unitname": "U1", "name": "Empty Unit", "visible": "true"},
+            {"unitname": "U2", "name": "Next Unit", "visible": "true"},
+        ]
+        win._render_unit_tree(win.units)
+        pumped_sec = []
+        monkeypatch.setattr(win, "_pump_section_queue", lambda: pumped_sec.append(True))
+        win._on_sections_loaded(7, 1, [])
+        assert len(pumped_sec) == 1
+    finally:
+        win.close()
