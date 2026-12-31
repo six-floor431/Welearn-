@@ -113,6 +113,9 @@ class StatusBadge(QFrame):
         )
         self._dot.setStyleSheet(f"background-color: {dot}; border-radius: 4px; border: none;")
 
+    def text(self) -> str:
+        return self._label.text()
+
 
 class SegmentedControl(QFrame):
     """多选项分段切换器。"""

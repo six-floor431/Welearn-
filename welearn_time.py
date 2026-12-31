@@ -1,8 +1,6 @@
 """拟人化学习时长任务引擎: 严格单通道串行学习、抖动心跳增量上报、单节网络容错与阶段休息。"""
 from __future__ import annotations
 
-import json
-import random
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -80,7 +78,9 @@ class TimeTask:
         )
 
     def _post_ajax(self, data: dict, headers: dict):
-        return welearn_common.request_with_retry(
+        if not self.controller.wait_if_paused():
+            raise WelearnError("已停止")
+        resp = welearn_common.request_with_retry(
             self.session,
             "POST",
             AJAX_URL,
@@ -89,6 +89,9 @@ class TimeTask:
             stop_event=self.stop_event,
             on_log=self.on_log,
         )
+        if welearn_common.is_session_expired_response(resp):
+            raise SessionExpiredError("登录会话已过期，请重新登录")
+        return resp
 
     def _sample_learning_time(self, target_time) -> int:
         if isinstance(target_time, int):
@@ -104,54 +107,15 @@ class TimeTask:
                 return f"已达到单次最长运行时长上限({self.behavior.max_minutes_per_run} 分钟)，拟人保护自动收尾"
         return None
 
-    def _collect_chapters(
-        self,
-        all_units: bool,
-        unit_list: Optional[List[int]],
-        section_map: Optional[Dict[int, List[int]]],
-    ) -> List[Tuple[int, dict]]:
-        indices = list(range(0, len(self.units))) if all_units else [u - 1 for u in (unit_list or [])]
-        queue: List[Tuple[int, dict]] = []
-        for unit in indices:
-            if self._stopped():
-                break
-            response = welearn_common.request_with_retry(
-                self.session,
-                "GET",
-                f"https://welearn.sflep.com/ajax/StudyStat.aspx?action=scoLeaves&cid={self.cid}&uid={self.uid}&unitidx={unit}&classid={self.classid}",
-                headers={"Referer": "https://welearn.sflep.com/student/course_info.aspx?cid=" + self.cid},
-                stop_event=self.stop_event,
-                on_log=self.on_log,
-            )
-            if welearn_common.is_session_expired_response(response):
-                raise SessionExpiredError("登录会话已过期，请重新登录")
-            if "异常" in response.text or "出错了" in response.text:
-                self.on_log(f"[警告] 单元 {unit + 1} 不可用，已跳过")
-                continue
-            try:
-                info_list = response.json()["info"]
-            except Exception as e:
-                self.on_log(f"[警告] 单元 {unit + 1} 小节数据异常({e})，已跳过")
-                continue
-            wanted = section_map.get(unit + 1) if section_map else None
-            unit_items: List[Tuple[int, dict]] = []
-            for no, chapter in enumerate(info_list, start=1):
-                if wanted and no not in wanted:
-                    continue
-                unit_items.append((unit + 1, chapter))
-            if self.behavior.order_mode == "shuffle_unit" and len(unit_items) > 1:
-                random.shuffle(unit_items)
-            queue.extend(unit_items)
-        return queue
-
     def run(self, units, param, sections=None) -> Dict[str, Any]:
         """严格串行逐节模拟学习时长，支持暂停/继续、抖动心跳增量推进与单节异常容错。"""
-        all_units, unit_list, section_map = welearn_common.normalize_targets(units, sections)
+        targets = welearn_common.normalize_targets(units, sections)
         self.behavior.validate()
 
         errors: List[str] = []
         succeed = 0
         skipped = 0
+        skip_reasons: Dict[str, int] = {}
         processed_active = 0
         total_learned_seconds = 0
         stopped_by_quota = False
@@ -161,7 +125,12 @@ class TimeTask:
             phase_label="正在整理学习队列...",
             detail="拉取目标章节列表",
         ))
-        queue = self._collect_chapters(all_units, unit_list, section_map)
+        plan_errors: List[str] = []
+        queue = welearn_common.plan_sections(
+            self.session, self.cid, self.uid, self.classid, self.units, targets,
+            shuffle=self.behavior.order_mode == "shuffle_unit",
+            stop_event=self.stop_event, on_log=self.on_log, errors=plan_errors,
+        )
         total_count = len(queue)
 
         if total_count > 0:
@@ -170,7 +139,7 @@ class TimeTask:
             )
 
         prev_uno: Optional[int] = None
-        for idx, (uno, chapter) in enumerate(queue, start=1):
+        for idx, (uno, _sec_no, chapter) in enumerate(queue, start=1):
             if self._stopped():
                 self.on_log("[停止] 已收到停止指令，退出时长学习队列")
                 break
@@ -197,16 +166,18 @@ class TimeTask:
                 stopped_by_quota = True
                 break
 
-            if str(chapter.get("isvisible", "true")).lower() == "false":
+            if not welearn_common.is_open(chapter):
+                skip_reasons["未开放"] = skip_reasons.get("未开放", 0) + 1
                 skipped += 1
-                self.on_log(f"[跳过] 未开放小节: {loc}")
+                self.on_log(f"[跳过] 单元 {uno} · 未开放小节: {loc}")
                 continue
 
             existing_sec = parse_cmi_seconds(chapter.get("learntime", 0))
             if self.behavior.skip_sufficient_time and existing_sec >= self.behavior.min_existing_seconds:
+                skip_reasons["时长达标"] = skip_reasons.get("时长达标", 0) + 1
                 skipped += 1
                 self.on_log(
-                    f"[跳过] 已学时长达标({existing_sec}s >= {self.behavior.min_existing_seconds}s): {loc}"
+                    f"[跳过] 单元 {uno} · 已学时长达标({existing_sec}s >= {self.behavior.min_existing_seconds}s): {loc}"
                 )
                 continue
 
@@ -261,10 +232,10 @@ class TimeTask:
 
             self.controller.emit(ProgressEvent(
                 phase="studying",
-                phase_label="小节学习完成",
+                phase_label="小节学习完成" if ok_item else ("已停止" if self._stopped() else "小节处理失败"),
                 current_unit=f"单元 {uno}",
                 current_section=loc,
-                completed_count=idx,
+                completed_count=processed_active + skipped,
                 total_count=total_count,
                 succeeded=succeed,
                 failed=len(errors),
@@ -337,7 +308,7 @@ class TimeTask:
         self.controller.emit(ProgressEvent(
             phase="done",
             phase_label="时长任务已结束",
-            completed_count=total_count if not self._stopped() and not stopped_by_quota else succeed + len(errors) + skipped,
+            completed_count=processed_active + skipped,
             total_count=total_count,
             succeeded=succeed,
             failed=len(errors),
@@ -347,10 +318,12 @@ class TimeTask:
 
         return {
             "total": total_count,
+            "plan_errors": plan_errors,
             "processed": processed_active,
             "succeed": succeed,
             "failed": len(errors),
             "skipped": skipped,
+            "skip_reasons": skip_reasons,
             "errors": list(errors),
             "learned_seconds": total_learned_seconds,
             "stopped_by_quota": stopped_by_quota,
@@ -389,47 +362,37 @@ class TimeTask:
                     return False, 0
 
             response = self._post_ajax({**common_data, "action": "getscoinfo_v7"}, common_headers)
-            if welearn_common.is_session_expired_response(response):
-                raise SessionExpiredError("登录会话已过期，请重新登录")
+            timelimitsec = welearn_common.extract_startsco_timelimitsec(response)
 
             if "学习数据不正确" in response.text:
                 if jitter > 0:
                     ok, _ = self.controller.sleep_interruptible(jitter, allow_skip=False)
                     if not ok:
                         return False, 0
-                self._post_ajax({**common_data, "action": "startsco160928"}, common_headers)
+                start_resp = self._post_ajax({**common_data, "action": "startsco160928"}, common_headers)
+                tl_start = welearn_common.extract_startsco_timelimitsec(start_resp)
+                if tl_start > 0:
+                    timelimitsec = tl_start
                 response = self._post_ajax({**common_data, "action": "getscoinfo_v7"}, common_headers)
-                if welearn_common.is_session_expired_response(response):
-                    raise SessionExpiredError("登录会话已过期，请重新登录")
+                if timelimitsec <= 0:
+                    timelimitsec = welearn_common.extract_startsco_timelimitsec(response)
                 if "学习数据不正确" in response.text:
                     self.on_log(f"[错误] 章节数据初始化失败: {loc}")
                     errors.append(loc)
                     return False, 0
 
-            try:
-                return_json = response.json().get("comment", "")
-            except Exception:
-                return_json = ""
-            crate = ""
-            cstatus = "not_attempted"
-            progress = "0"
-            total_time_raw = "0"
-            session_time_raw = "0"
-            if isinstance(return_json, str) and "cmi" in return_json:
-                try:
-                    cmi = json.loads(return_json).get("cmi") or {}
-                    if isinstance(cmi, dict):
-                        score_obj = cmi.get("score")
-                        if isinstance(score_obj, dict):
-                            crate = str(score_obj.get("scaled", ""))
-                        cstatus = str(cmi.get("completion_status", cstatus))
-                        progress = str(cmi.get("progress_measure", progress))
-                        total_time_raw = str(cmi.get("total_time", "0"))
-                        session_time_raw = str(cmi.get("session_time", "0"))
-                except Exception:
-                    pass
+            hb_extra: Dict[str, str] = {"endcaltime": "false"}
+            if timelimitsec > 0:
+                hb_extra["timelimitsec"] = str(timelimitsec)
 
-            base_total_sec = parse_cmi_seconds(total_time_raw)
+            cmi = welearn_common.read_cmi(response)
+            score = cmi.get("score")
+            crate = str(score.get("scaled", "")) if isinstance(score, dict) else ""
+            cstatus = str(cmi.get("completion_status") or "not_attempted")
+            progress = str(cmi.get("progress_measure") or "0")
+            total_time_raw = str(cmi.get("total_time") or "0")
+            session_time_raw = str(cmi.get("session_time") or "0")
+            base_total_sec = max(parse_cmi_seconds(total_time_raw), parse_cmi_seconds(chapter.get("learntime")))
 
             if jitter > 0:
                 ok, _ = self.controller.sleep_interruptible(jitter, allow_skip=False)
@@ -439,6 +402,7 @@ class TimeTask:
             self._post_ajax(
                 {
                     **common_data,
+                    **hb_extra,
                     "action": "keepsco_with_getticket_with_updatecmitime",
                     "session_time": session_time_raw,
                     "total_time": total_time_raw,
@@ -457,18 +421,23 @@ class TimeTask:
                     ses_val = format_cmi_time(sec, session_time_raw)
                     tot_val = format_cmi_time(base_total_sec + sec, total_time_raw)
                     try:
-                        self._post_ajax(
+                        hb_resp = self._post_ajax(
                             {
                                 **common_data,
+                                **hb_extra,
                                 "action": "keepsco_with_getticket_with_updatecmitime",
                                 "session_time": ses_val,
                                 "total_time": tot_val,
                             },
                             common_headers,
                         )
+                        srv_sec = welearn_common.extract_sco_accepted_seconds(hb_resp)
+                        srv_note = f" | 服务端确认 +{srv_sec}s" if srv_sec is not None else ""
                         self.on_log(
-                            f"[心跳] {loc} 已驻留 {sec}/{learning_time} 秒 (第 {hb_state['count']} 次保活)"
+                            f"[心跳] {loc} 已驻留 {sec}/{learning_time} 秒 (第 {hb_state['count']} 次保活{srv_note})"
                         )
+                    except SessionExpiredError:
+                        raise
                     except Exception as hb_err:
                         self.on_log(f"[警告] {loc} 心跳波动({hb_err})，将继续学习")
                     hb_state["next"] = sec + self.behavior.sample_int(
@@ -496,17 +465,18 @@ class TimeTask:
             if not ok:
                 if self.behavior.save_on_stop and actual_sec >= 5:
                     try:
-                        self.session.post(
+                        heartbeat = self.session.post(
                             AJAX_URL,
                             data={
                                 **common_data,
+                                **hb_extra,
                                 "action": "keepsco_with_getticket_with_updatecmitime",
                                 "session_time": format_cmi_time(actual_sec, session_time_raw),
                                 "total_time": format_cmi_time(base_total_sec + actual_sec, total_time_raw),
                             },
                             headers=common_headers,
                         )
-                        self.session.post(
+                        saved = self.session.post(
                             AJAX_URL,
                             data={
                                 **common_data,
@@ -516,9 +486,12 @@ class TimeTask:
                                 "status": "unknown",
                                 "progress": progress,
                                 "trycount": "0",
+                                "endcaltime": "false",
                             },
                             headers=common_headers,
                         )
+                        if not all(welearn_common.response_ret_ok(r, allow_empty=True) for r in (heartbeat, saved)):
+                            raise WelearnError("服务器未确认停止时保存的结果")
                         self.on_log(f"[收尾] 已保存当前已学 {actual_sec} 秒进度: {loc}")
                     except Exception as save_err:
                         self.on_log(f"[警告] 停止时保存进度失败: {save_err}")
@@ -530,6 +503,7 @@ class TimeTask:
                 self._post_ajax(
                     {
                         **common_data,
+                        **hb_extra,
                         "action": "keepsco_with_getticket_with_updatecmitime",
                         "session_time": format_cmi_time(actual_sec, session_time_raw),
                         "total_time": format_cmi_time(base_total_sec + actual_sec, total_time_raw),
@@ -549,11 +523,10 @@ class TimeTask:
                     "status": "unknown",
                     "progress": progress,
                     "trycount": "0",
+                    "endcaltime": "false",
                 },
                 common_headers,
             )
-            if welearn_common.is_session_expired_response(save_resp):
-                raise SessionExpiredError("登录会话已过期，请重新登录")
             if not welearn_common.response_ret_ok(save_resp, allow_empty=True):
                 self.on_log(f"[错误] 章节时长保存失败(服务端拒绝): {loc}")
                 errors.append(loc)

@@ -103,15 +103,19 @@ class AIAssistantConfig:
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "AIAssistantConfig":
         if not isinstance(data, dict):
             return cls()
+        try:
+            timeout = max(10, min(180, int(data.get("timeout_seconds") or 45)))
+        except (TypeError, ValueError, OverflowError):
+            timeout = 45
         return cls(
-            enabled=bool(data.get("enabled", False)),
+            enabled=data.get("enabled", False) is True,
             provider=str(data.get("provider", "deepseek") or "deepseek"),
             base_url=str(data.get("base_url", "https://api.deepseek.com/v1") or ""),
             api_key=str(data.get("api_key", "") or ""),
             model=str(data.get("model", "deepseek-chat") or ""),
-            timeout_seconds=max(10, min(180, int(data.get("timeout_seconds", 45) or 45))),
-            auto_submit_exam=bool(data.get("auto_submit_exam", True)),
-            auto_generate_assets=bool(data.get("auto_generate_assets", True)),
+            timeout_seconds=timeout,
+            auto_submit_exam=data.get("auto_submit_exam", True) is True,
+            auto_generate_assets=data.get("auto_generate_assets", True) is True,
         )
 
 
@@ -177,7 +181,10 @@ class AIAssistant:
             with urllib.request.urlopen(req, timeout=self.config.timeout_seconds) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", errors="ignore")[:240]
+            detail = e.read().decode("utf-8", errors="ignore")
+            if key:
+                detail = detail.replace(key, "[已隐藏]")
+            detail = detail[:240]
             raise RuntimeError(f"AI 接口返回 HTTP {e.code}: {detail}") from e
         except Exception as e:
             raise RuntimeError(f"AI 接口调用失败: {e}") from e
@@ -478,7 +485,8 @@ def synthesize_english_wav(text: str, use_system_tts: bool = True) -> Tuple[byte
                 creationflags=creation_flags,
             )
             if proc.returncode == 0 and os.path.isfile(tmp_wav) and os.path.getsize(tmp_wav) > 100:
-                wav_bytes = open(tmp_wav, "rb").read()
+                with open(tmp_wav, "rb") as audio_file:
+                    wav_bytes = audio_file.read()
                 with wave.open(io.BytesIO(wav_bytes), "rb") as w:
                     dur = w.getnframes() / float(w.getframerate() or 16000)
                 return wav_bytes, round(dur, 2), "Windows SAPI 英文语音合成"

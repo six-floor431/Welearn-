@@ -1,5 +1,6 @@
 .venv/
 build/
+repair-backup/
 dist/
 __pycache__/
 *.pyc

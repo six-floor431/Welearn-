@@ -63,6 +63,7 @@ class AIConfigDialog(QDialog):
         form.addRow("接口预设", self.provider_combo)
 
         self.base_url_edit = QLineEdit(self)
+        self.base_url_edit.textEdited.connect(self._on_endpoint_edited)
         self.base_url_edit.setPlaceholderText("例如 https://api.deepseek.com/v1")
         form.addRow("API Base URL", self.base_url_edit)
 
@@ -133,7 +134,14 @@ class AIConfigDialog(QDialog):
         self.auto_generate_assets_cb.setChecked(cfg.auto_generate_assets)
         self._update_field_states(cfg.enabled)
 
+    def _on_endpoint_edited(self, _value: str) -> None:
+        if self.api_key_edit.text():
+            self.api_key_edit.clear()
+            self.show_key_cb.setChecked(False)
+            self.status_lbl.setText("接口地址已变化，请重新填写对应的 API Key。")
+
     def _on_provider_changed(self, _idx: int) -> None:
+        self._on_endpoint_edited("")
         key = str(self.provider_combo.currentData() or "custom")
         preset = AI_PROVIDER_PRESETS.get(key)
         if preset and key != "custom":
@@ -142,7 +150,7 @@ class AIConfigDialog(QDialog):
 
     def _update_field_states(self, enabled: bool) -> None:
         for w in (self.provider_combo, self.base_url_edit, self.model_edit, self.api_key_edit, self.show_key_cb, self.test_btn):
-            w.setEnabled(enabled)
+            w.setEnabled(enabled and self._test_worker is None)
 
     def build_config(self) -> AIAssistantConfig:
         return AIAssistantConfig(
@@ -157,6 +165,8 @@ class AIConfigDialog(QDialog):
         )
 
     def _on_test_clicked(self) -> None:
+        if self._test_worker is not None:
+            return
         cfg = self.build_config()
         if not cfg.is_ready():
             QMessageBox.warning(self, "配置不完整", "请先填写 API Base URL、模型名称和 API Key。")
@@ -164,15 +174,23 @@ class AIConfigDialog(QDialog):
         self.test_btn.setEnabled(False)
         self.status_lbl.setStyleSheet("color: #2563EB; font-size: 12px;")
         self.status_lbl.setText("正在向模型发送连通性测试请求...")
-        worker = AITestWorker(cfg, self)
+        owner = self.parentWidget()
+        managed = hasattr(owner, "_track_worker")
+        worker = AITestWorker(cfg, owner if managed else self)
         worker.finished_test.connect(self._on_test_finished)
-        worker.finished.connect(worker.deleteLater)
         self._test_worker = worker
-        worker.start()
+        self._update_field_states(False)
+        if managed:
+            owner._track_worker(worker)
+        else:
+            worker.finished.connect(worker.deleteLater)
+            worker.start()
 
     def _on_test_finished(self, ok: bool, msg: str) -> None:
-        self.test_btn.setEnabled(self.enabled_cb.isChecked())
+        if self.sender() is not self._test_worker:
+            return
         self._test_worker = None
+        self._update_field_states(self.enabled_cb.isChecked())
         if ok:
             self.status_lbl.setStyleSheet("color: #059669; font-size: 12px; font-weight: 600;")
             self.status_lbl.setText(msg)
@@ -188,8 +206,8 @@ class AIConfigDialog(QDialog):
                 worker.finished_test.disconnect(self._on_test_finished)
             except Exception:
                 pass
-            if worker.isRunning():
-                worker.wait(3000)
+            if worker.parent() is self and worker.isRunning():
+                worker.wait()
 
     def done(self, r: int) -> None:
         self._stop_test_worker()

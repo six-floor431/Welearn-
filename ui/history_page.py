@@ -76,7 +76,7 @@ class HistoryPage(QWidget):
         self.table = QTableWidget(0, 8, card)
         self.table.setHorizontalHeaderLabels([
             "完成时间", "课程名称", "模式", "拟人档位",
-            "完成/规划", "成/败/跳", "模拟时长", "状态",
+            "处理/规划", "成/败/跳", "模拟时长", "状态",
         ])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -143,10 +143,18 @@ class HistoryPage(QWidget):
         if not path:
             return
         headers = ["timestamp", "course", "mode_label", "preset_label", "processed", "total", "succeed", "failed", "skipped", "simulated_seconds", "status"]
-        with Path(path).open("w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=headers, extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows(self._records)
+        try:
+            with Path(path).open("w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=headers, extrasaction="ignore")
+                writer.writeheader()
+                for record in self._records:
+                    writer.writerow({
+                        key: "'" + val if isinstance(val, str) and val.lstrip().startswith(("=", "+", "-", "@")) else val
+                        for key, val in record.items()
+                    })
+        except OSError as exc:
+            QMessageBox.warning(self, "导出失败", f"无法写入 CSV，请关闭占用文件的应用后重试。\n{exc}")
+            return
         QMessageBox.information(self, "导出成功", f"已成功导出 {len(self._records)} 条记录。")
 
     def _confirm_clear(self) -> None:

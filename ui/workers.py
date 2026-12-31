@@ -38,8 +38,9 @@ class LoginWorker(_CancelableWorker):
         self.password = password
 
     def run(self) -> None:
-        session = welearn_common.new_session()
+        session = None
         try:
+            session = welearn_common.new_session()
             welearn_common.login(
                 session,
                 self.username,
@@ -58,7 +59,7 @@ class LoginWorker(_CancelableWorker):
             if hasattr(session, "close"):
                 session.close()
             if not self.stop_event.is_set():
-                self.failed.emit(self.epoch, f"网络或服务异常: {e}")
+                self.failed.emit(self.epoch, f"网络或服务异常: {welearn_common.format_request_error(e)}")
             return
         if self.stop_event.is_set():
             if hasattr(session, "close"):
@@ -237,6 +238,7 @@ class TaskItemsWorker(_CancelableWorker):
         self.cid = str(cid)
         self.task = dict(task)
         self.taskid = str(task.get("taskid") or "")
+        self.row_key = str(task.get("_row_key") or self.taskid)
         self.pace_delay = pace_delay
 
     def run(self) -> None:
@@ -259,14 +261,14 @@ class TaskItemsWorker(_CancelableWorker):
             )
         except (LoginError, WelearnError) as e:
             if not self.stop_event.is_set():
-                self.failed.emit(self.course_epoch, self.taskid, str(e))
+                self.failed.emit(self.course_epoch, self.row_key, str(e))
             return
         except Exception as e:
             if not self.stop_event.is_set():
-                self.failed.emit(self.course_epoch, self.taskid, f"加载作业详情异常: {e}")
+                self.failed.emit(self.course_epoch, self.row_key, f"加载作业详情异常: {e}")
             return
         if not self.stop_event.is_set():
-            self.loaded.emit(self.course_epoch, self.taskid, items)
+            self.loaded.emit(self.course_epoch, self.row_key, items)
 
 
 class StudyRunWorker(QThread):
@@ -308,12 +310,13 @@ class StudyRunWorker(QThread):
         self.time_param = time_param
         self.behavior = behavior
         self.controller = controller
+        # 启动线程前清除上一次任务的状态，保留用户点击启动后立即发出的停止信号。
+        self.controller.reset_for_run()
 
     def request_stop(self) -> None:
         self.controller.request_stop()
 
     def run(self) -> None:
-        self.controller.reset_for_run()
         self.controller.on_progress = self.progress.emit
         try:
             if self.mode == "accuracy":
@@ -408,6 +411,8 @@ class HomeworkRunWorker(QThread):
         self.time_param = time_param
         self.behavior = behavior
         self.controller = controller
+        # 启动线程前清除上一次任务的状态，保留用户点击启动后立即发出的停止信号。
+        self.controller.reset_for_run()
         self.ai_config = ai_config
         self.materials = dict(materials) if materials else None
 
@@ -415,7 +420,6 @@ class HomeworkRunWorker(QThread):
         self.controller.request_stop()
 
     def run(self) -> None:
-        self.controller.reset_for_run()
         self.controller.on_progress = self.progress.emit
         try:
             task = welearn_homework.HomeworkTask(

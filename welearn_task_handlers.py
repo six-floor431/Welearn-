@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import json
 import mimetypes
-import os
 import random
 import re
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote, urljoin
@@ -38,14 +38,14 @@ def _safe_filename(name: str, default: str = "submission") -> str:
 
 
 def _save_draft_text(taskid: str, title: str, suffix: str, text: str) -> str:
-    fname = f"task_{taskid or 'x'}_{_safe_filename(title)}_{int(time.time())}{suffix}"
+    fname = f"task_{_safe_filename(taskid, 'x')}_{_safe_filename(title)}_{uuid.uuid4().hex[:12]}{suffix}"
     path = _drafts_dir() / fname
     path.write_text(text, encoding="utf-8")
     return str(path)
 
 
 def _save_draft_bytes(taskid: str, title: str, suffix: str, data: bytes) -> str:
-    fname = f"task_{taskid or 'x'}_{_safe_filename(title)}_{int(time.time())}{suffix}"
+    fname = f"task_{_safe_filename(taskid, 'x')}_{_safe_filename(title)}_{uuid.uuid4().hex[:12]}{suffix}"
     path = _drafts_dir() / fname
     path.write_bytes(data)
     return str(path)
@@ -260,12 +260,21 @@ def extract_exam_questions(html_text: str) -> List[Dict[str, Any]]:
             val = str(ctrl.get("value") or "").strip()
             lbl = _find_control_label(ctrl) or val
             options.append({"value": val, "label": lbl[:240]})
-            if ctrl.has_attr("data-solution"):
-                sol_val = str(ctrl.get("data-solution") or val).strip() or val
+            sol_raw = ""
+            for attr_name in ("data-solution", "data-answer", "data-correct", "iscorrect", "correct"):
+                if ctrl.has_attr(attr_name):
+                    cand = str(ctrl.get(attr_name) or "").strip()
+                    if cand.lower() in ("false", "0", "no", "n", "f", "wrong", "incorrect"):
+                        continue
+                    # 布尔标记(true/1/yes 或无值属性)必须回填控件实际 value，避免把 "true" 当作单选答案提交
+                    sol_raw = val if cand.lower() in ("", "true", "1", "yes", "y", "t", attr_name) else cand
+                    break
+            if sol_raw:
                 if itype == "checkbox":
-                    solution.append(sol_val)
+                    if sol_raw not in solution:
+                        solution.append(sol_raw)
                 else:
-                    solution = sol_val
+                    solution = sol_raw
         stem = _find_question_stem(controls[0]) or name
         questions.append({
             "qid": name,
@@ -282,12 +291,21 @@ def extract_exam_questions(html_text: str) -> List[Dict[str, Any]]:
             continue
         seen_qids.add(name)
         options = []
-        sol = str(sel.get("data-solution") or "").strip() or None
+        sol = str(sel.get("data-solution") or sel.get("data-answer") or "").strip() or None
+        if sol and sol.lower() in ("false", "0", "no"):
+            sol = None
         for opt in sel.find_all("option"):
             ov = str(opt.get("value") if opt.get("value") is not None else opt.get_text(strip=True)).strip()
             olbl = opt.get_text(" ", strip=True)
             if ov or olbl:
                 options.append({"value": ov, "label": olbl[:180]})
+            if sol is None and ov:
+                for attr_name in ("data-solution", "data-answer", "data-correct", "correct", "iscorrect"):
+                    if opt.has_attr(attr_name):
+                        cand = str(opt.get(attr_name) or "").strip().lower()
+                        if cand not in ("false", "0", "no", "n", "f"):
+                            sol = ov
+                            break
         questions.append({
             "qid": name,
             "qtype": "select",
@@ -305,7 +323,8 @@ def extract_exam_questions(html_text: str) -> List[Dict[str, Any]]:
         if name.startswith("__") or any(k in name.lower() for k in ("search", "captcha", "verify", "keyword")):
             continue
         seen_qids.add(name)
-        sol = str(inp.get("data-solution") or "").split("/")[0].strip() or None
+        raw_sol = str(inp.get("data-solution") or inp.get("data-answer") or inp.get("answer") or "").strip()
+        sol = None if raw_sol.lower() in ("false", "0", "no") else (raw_sol.split("/")[0].strip() or None)
         questions.append({
             "qid": name,
             "qtype": "text",
@@ -319,7 +338,8 @@ def extract_exam_questions(html_text: str) -> List[Dict[str, Any]]:
         if not name or name in seen_qids:
             continue
         seen_qids.add(name)
-        sol = str(ta.get("data-solution") or "").strip() or None
+        raw_sol = str(ta.get("data-solution") or ta.get("data-answer") or ta.get("answer") or "").strip()
+        sol = None if raw_sol.lower() in ("false", "0", "no") else (raw_sol or None)
         questions.append({
             "qid": name,
             "qtype": "textarea",
@@ -343,9 +363,14 @@ def extract_ajax_submit_hint(html_text: str, base_url: str) -> Optional[Dict[str
         return None
     raw_url = m.group(1).strip()
     act_m = re.search(r"""['"]?action['"]?\s*[:=]\s*['"]([A-Za-z0-9_]+)['"]""", text[m.start() : m.start() + 500], re.I)
+    if act_m:
+        action = act_m.group(1)
+    else:
+        qs_act = re.search(r"""[?&]action=([A-Za-z0-9_]+)""", raw_url, re.I)
+        action = qs_act.group(1) if qs_act else "submit"
     return {
         "url": urljoin(base_url, raw_url),
-        "action": act_m.group(1) if act_m else "submit",
+        "action": action,
     }
 
 
@@ -394,23 +419,30 @@ def _check_submit_response(resp: Any) -> Tuple[bool, str]:
     anti = welearn_common.detect_anti_cheat_or_captcha(text)
     if anti:
         return False, f"触发强制人机校验/监考({anti})，需前往网页端手动完成"
-    if status_code >= 400:
+    if not 200 <= status_code < 300:
         return False, f"服务器返回 HTTP {status_code}"
+    data = None
     try:
-        data = resp.json()
-        if isinstance(data, dict):
-            if "ret" in data and data.get("ret") not in (0, "0", True):
-                return False, str(data.get("mess") or data.get("msg") or f"ret={data.get('ret')}")
-            if "code" in data and data.get("code") not in (0, "0", 200, "200"):
-                return False, str(data.get("msg") or data.get("mess") or f"code={data.get('code')}")
-            if data.get("success") is False:
-                return False, str(data.get("message") or data.get("msg") or "提交被拒绝")
-    except Exception:
-        pass
+        data = welearn_common.response_json(resp)
+    except (TypeError, ValueError):
+        if text.lstrip().startswith(("{", "[")):
+            return False, "提交响应格式异常"
+    else:
+        if not isinstance(data, dict):
+            return False, "无法确认提交结果"
+        for field, accepted in (("ret", {"0", "true"}), ("code", {"0", "200"}), ("success", {"true", "1"})):
+            if field in data and str(data[field]).casefold() not in accepted:
+                return False, str(data.get("message") or data.get("mess") or data.get("msg") or f"{field}={data[field]}")
+        if not any(k in data for k in ("ret", "code", "success")):
+            return False, "服务器未确认提交成功"
     if any(err in text for err in ("提交失败", "参数错误", "无权访问", "已过截止时间", "超过截止时间")):
         for err in ("已过截止时间", "超过截止时间", "无权访问", "参数错误", "提交失败"):
             if err in text:
                 return False, err
+    if data is None and status_code != 204:
+        content = BeautifulSoup(text, "html.parser").get_text(" ", strip=True).casefold()
+        if not any(success in content for success in ("提交成功", "已提交", "保存成功", "发布成功", "上传成功", "已交卷", "successfully")):
+            return False, "未收到明确的成功确认，请前往平台核对"
     return True, "提交响应正常"
 
 
@@ -424,6 +456,8 @@ def submit_parsed_form(
     on_log: Callable[[str], None] = lambda _m: None,
 ) -> Tuple[bool, str]:
     """根据解析出的 HTML <form> 结构合并隐藏域、字段值与附件，发起真实提交请求。"""
+    if not welearn_common.is_welearn_url(form.get("action", "")):
+        return False, "表单地址不属于课程平台，未发送内容或附件"
     pairs: List[Tuple[str, str]] = []
     for k, v in (form.get("hidden_fields") or {}).items():
         if k not in field_values:
@@ -579,10 +613,19 @@ def execute_extended_task(
     ai = AIAssistant(ai_cfg)
     custom_text, custom_file, preset_answers = _resolve_material_for_task(task, materials)
 
-    on_log(f"[{cat_label}] ({idx}/{total_count}) 正在打开任务页: {title} -> {entry_url}")
+    on_log(f"[{cat_label}] ({idx}/{total_count}) 正在打开任务页: {title}")
 
     # 1. 拉取真实任务页面（外链站点不发站内 Referer 防泄密，站内带 course_info Referer）
-    is_internal = "welearn.sflep.com" in entry_url.lower()
+    is_internal = welearn_common.is_welearn_url(entry_url)
+    if not welearn_common.url_host(entry_url) or (not is_internal and category != "external"):
+        raise WelearnError("任务地址与平台不符，请通过网页核对")
+    if custom_file and category in ("oral", "attachment"):
+        if not Path(custom_file).is_file() or not Path(custom_file).stat().st_size:
+            raise WelearnError("指定文件不存在或为空，未替换为自动生成的材料")
+        if category == "oral" and Path(custom_file).suffix.lower() not in {
+            ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wma", ".opus", ".amr"
+        }:
+            raise WelearnError("口语任务绑定的文件不是音频，请重新选择")
     req_headers = {"Referer": course_ref} if is_internal else {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
     }
@@ -664,7 +707,7 @@ def execute_extended_task(
         if not ai_cfg.auto_submit_exam:
             msg = f"已按配置仅保存答题草稿({len(answers)}/{len(questions)} 题)至 {draft_path}，未自动交卷"
             on_log(f"[草稿] {title}: {msg}")
-            return {"ok": True, "skipped": False, "blocked_by_captcha": False, "elapsed": elapsed,
+            return {"ok": True, "draft_only": True, "skipped": False, "blocked_by_captcha": False, "elapsed": elapsed,
                     "message": msg, "draft_path": draft_path}
 
         target_form = _pick_best_form(forms, prefer_controls=True)
@@ -688,11 +731,22 @@ def execute_extended_task(
     # 分支 2: 主观写作 / 作文 / 翻译 (writing)
     # =========================================================================
     if category == "writing":
+        writing_sid = _extract_writing_sid(html_text) if is_internal else ""
+        api_prompt, api_title = ("", "")
+        if writing_sid:
+            api_prompt, api_title = _fetch_writing_subject(
+                session, writing_sid, entry_url, controller.stop_event, on_log
+            )
+        effective_prompt = api_prompt or prompt_text
+        effective_title = api_title or title
+        sample_essay = welearn_common.extract_writing_sample_essay(html_text) if not custom_text else ""
         if custom_text:
             essay_text, src_tag = custom_text, "user"
+        elif sample_essay and len(sample_essay.split()) >= max(20, min_words // 2):
+            essay_text, src_tag = sample_essay, "sample"
         else:
-            essay_text, src_tag = ai.generate_writing(title, prompt_text, min_words=min_words)
-        src_cn = {"user": "自定义正文", "ai": "AI 按题干生成", "fallback": "结构化离线英文模板"}[src_tag]
+            essay_text, src_tag = ai.generate_writing(effective_title, effective_prompt, min_words=min_words)
+        src_cn = {"user": "自定义正文", "sample": "课件内置范文", "ai": "AI 按题干生成", "fallback": "结构化离线英文模板"}[src_tag]
         draft_path = _save_draft_text(tid, title, "_writing.txt", essay_text)
         on_log(f"[写作] 「{title}」已准备提交正文({src_cn}，约 {len(essay_text.split())} 词) | 草稿: {draft_path}")
 
@@ -703,6 +757,35 @@ def execute_extended_task(
         if not ok_wait:
             return {"ok": False, "skipped": False, "blocked_by_captcha": False, "elapsed": elapsed,
                     "message": "用户已停止", "draft_path": draft_path}
+
+        # 优先使用平台原生 /ajax/Essay.aspx?srcType=ajax&action=setask&sid=...&tid=... 接口
+        if writing_sid and is_internal:
+            ts_ms = int(time.time() * 1000)
+            submit_url = (
+                f"{welearn_common.ESSAY_AJAX_URL}?srcType=ajax&action=setask"
+                f"&sid={quote(writing_sid)}&tid={quote(tid)}&nocache={ts_ms}"
+            )
+            resp_essay = welearn_common.request_with_retry(
+                session,
+                "POST",
+                submit_url,
+                data={
+                    "action": "setask",
+                    "sid": writing_sid,
+                    "tid": tid,
+                    "title": effective_title,
+                    "content": essay_text,
+                    "seconds": str(max(30, elapsed)),
+                    "nocache": str(ts_ms),
+                },
+                headers=welearn_common.build_ajax_headers(entry_url),
+                stop_event=controller.stop_event,
+                on_log=on_log,
+            )
+            ok_sub, sub_msg = _check_submit_response(resp_essay)
+            on_log(f"[{'完成' if ok_sub else '警告'}] 写作「{title}」Essay API(setask) 提交: {sub_msg}")
+            return {"ok": ok_sub, "skipped": False, "blocked_by_captcha": False, "elapsed": elapsed,
+                    "message": sub_msg, "draft_path": draft_path}
 
         target_form = _pick_best_form(forms, prefer_textarea=True)
         if target_form is not None:
@@ -726,6 +809,8 @@ def execute_extended_task(
         # 无 <form> 时尝试页面内解析出的 AJAX 写作接口（如 /ajax/Essay.aspx）
         ajax_hint = extract_ajax_submit_hint(html_text, entry_url)
         if ajax_hint:
+            if not welearn_common.is_welearn_url(ajax_hint["url"]):
+                raise WelearnError("提交地址不属于课程平台，正文已保存在本地")
             resp_ajax = welearn_common.request_with_retry(
                 session,
                 "POST",
@@ -761,7 +846,7 @@ def execute_extended_task(
         audio_name: str
         audio_dur: float
         script_text = custom_text
-        if custom_file and os.path.isfile(custom_file):
+        if custom_file:
             audio_bytes = Path(custom_file).read_bytes()
             audio_name = Path(custom_file).name
             audio_dur = max(4.0, float(base_dwell))
@@ -773,6 +858,8 @@ def execute_extended_task(
             else:
                 script_src = "user"
             audio_bytes, audio_dur, engine_desc = synthesize_english_wav(script_text)
+            if "兜底" in engine_desc:
+                raise WelearnError("语音合成失败，未上传无语音的占位音频，请绑定有效录音")
             audio_name = f"{_safe_filename(title, 'oral')}.wav"
             draft_path = _save_draft_bytes(tid, title, "_oral.wav", audio_bytes)
             on_log(
@@ -854,9 +941,16 @@ def execute_extended_task(
                     field_values[tf["name"]] = f"Re: {title}"
                 elif tf["type"] == "number" or any(k in low_name for k in ("score", "grade", "point", "rate")):
                     field_values[tf["name"]] = str(random.randint(88, 96))
-            # 若存在互评打分下拉/单选，选合理高分项
+            # 若存在互评打分下拉/单选，跳过空占位项并选合理高分项
             for sel in target_form["select_fields"]:
-                if sel["options"]:
+                valid_opts = [
+                    o for o in sel["options"]
+                    if str(o.get("value") or "").strip() not in ("", "-1", "0")
+                    and "请选择" not in str(o.get("label") or "")
+                ]
+                if valid_opts:
+                    field_values[sel["name"]] = valid_opts[-1]["value"]
+                elif sel["options"]:
                     field_values[sel["name"]] = sel["options"][-1]["value"]
             for rname, ropts in target_form["radio_groups"].items():
                 if ropts:
@@ -881,7 +975,7 @@ def execute_extended_task(
         upload_bytes: bytes
         upload_name: str
         note_text = custom_text
-        if custom_file and os.path.isfile(custom_file):
+        if custom_file:
             upload_bytes = Path(custom_file).read_bytes()
             upload_name = Path(custom_file).name
             draft_path = custom_file
@@ -931,7 +1025,7 @@ def execute_extended_task(
                     "message": sub_msg, "draft_path": draft_path}
 
         # 部分作业页仅支持正文提交不要求附件
-        if target_form and target_form["text_fields"]:
+        if not custom_file and note_text and target_form and target_form["text_fields"]:
             tf = target_form["text_fields"][0]["name"]
             ok_sub, sub_msg = submit_parsed_form(
                 session, target_form, {tf: note_text or title}, referer=entry_url,
@@ -957,6 +1051,59 @@ def execute_extended_task(
         return {"ok": False, "skipped": False, "blocked_by_captcha": False, "elapsed": elapsed,
                 "message": "用户已停止", "draft_path": ""}
 
+    if is_internal and "punchtasksubmit.aspx" in entry_url.lower():
+        periods = _parse_punch_periods(html_text)
+        now_dt = datetime.now()
+        due_period = None
+        for p in periods:
+            if p["status"] != "0" or not p["punch_id"]:
+                continue
+            b_dt = _parse_punch_dt(p["begin"])
+            e_dt = _parse_punch_dt(p["end"])
+            if b_dt and e_dt and b_dt <= now_dt <= e_dt:
+                due_period = p
+                break
+        if not due_period:
+            on_log(f"[跳过] 打卡任务「{title}」当前没有处于打卡窗口内的待打卡周期")
+            return {"ok": True, "skipped": True, "blocked_by_captcha": False, "elapsed": elapsed,
+                    "message": "当前没有待打卡周期", "draft_path": ""}
+        viewstate = _hidden_input_value(html_text, "__VIEWSTATE")
+        if not viewstate:
+            msg = "打卡页面缺少 __VIEWSTATE，请前往网页端手动提交"
+            on_log(f"[警告] {title}: {msg}")
+            return {"ok": False, "skipped": False, "blocked_by_captcha": False, "elapsed": elapsed,
+                    "message": msg, "draft_path": ""}
+        punch_form = {
+            "__VIEWSTATE": viewstate,
+            "__VIEWSTATEGENERATOR": _hidden_input_value(html_text, "__VIEWSTATEGENERATOR") or "7AFD0A8B",
+            "ctl00$baseMaterContent$taAnswer": custom_text or "已完成本次学习任务。",
+            "ctl00$baseMaterContent$hdFName": "",
+            "ctl00$baseMaterContent$uploadvalue": "",
+            "ctl00$baseMaterContent$hdSessionID": _hidden_input_value(html_text, "ctl00$baseMaterContent$hdSessionID"),
+            "ctl00$baseMaterContent$hdAuth": _hidden_input_value(html_text, "ctl00$baseMaterContent$hdAuth"),
+            "ctl00$baseMaterContent$hiddenPunchID": due_period["punch_id"],
+            "ctl00$baseMaterContent$hiddenSeconds": str(max(30, elapsed)),
+            "ctl00$baseMaterContent$btnSubmit": "提 交",
+        }
+        resp_punch = welearn_common.request_with_retry(
+            session,
+            "POST",
+            entry_url,
+            data=punch_form,
+            headers={"Referer": course_ref, "Content-Type": "application/x-www-form-urlencoded"},
+            stop_event=controller.stop_event,
+            on_log=on_log,
+        )
+        p_html = str(getattr(resp_punch, "text", "") or "")
+        if re.search(r"已完成本次打卡任务|已打卡|success", p_html, re.I):
+            on_log(f"[完成] 打卡任务「{title}」已提交并确认(punchId={due_period['punch_id']})")
+            return {"ok": True, "skipped": False, "blocked_by_captcha": False, "elapsed": elapsed,
+                    "message": "打卡完成", "draft_path": ""}
+        msg = "服务端未确认打卡成功，请到网页端核对"
+        on_log(f"[警告] 打卡任务「{title}」: {msg}")
+        return {"ok": False, "skipped": False, "blocked_by_captcha": False, "elapsed": elapsed,
+                "message": msg, "draft_path": ""}
+
     if is_internal:
         # 站内普通任务若存在确认完成/已读表单，自动提交
         target_form = _pick_best_form(forms)
@@ -977,7 +1124,9 @@ def execute_extended_task(
 
     # 第三方外链检测是否需要额外第三方账号登录
     low_html = html_text.lower()
-    if any(k in low_html for k in ('type="password"', "type='password'", "请先登录", "账号登录")) and not forms:
+    if BeautifulSoup(low_html, "html.parser").select_one("input[type=password]") or any(
+        k in low_html for k in ("请先登录", "账号登录")
+    ):
         msg = "第三方外链需要独立登录，已完成访问记录，请点击「浏览器打开」手动登录完成"
         on_log(f"[提示] 外链「{title}」: {msg}")
         return {"ok": False, "skipped": False, "blocked_by_captcha": False, "elapsed": elapsed,
@@ -986,6 +1135,93 @@ def execute_extended_task(
     on_log(f"[完成] 外链任务「{title}」已访问并拟人停留 {elapsed} 秒")
     return {"ok": True, "skipped": False, "blocked_by_captcha": False, "elapsed": elapsed,
             "message": f"外链已访问并停留 {elapsed} 秒", "draft_path": ""}
+
+
+def _extract_writing_sid(html_text: str) -> str:
+    """从 TaskWriting.aspx 提取作文题目 ID(sid)，兼容 li_elist_ 与 var SID 两种写法。"""
+    text = html_text or ""
+    for pat in (r"\bli_elist_(\d+)\b", r"""\bvar\s+SID\s*=\s*['"](\d+)['"]"""):
+        m = re.search(pat, text, re.I)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _fetch_writing_subject(session, sid: str, referer: str, stop_event, on_log) -> Tuple[str, str]:
+    """调用 /ajax/subject.aspx?srcType=ajax&gss={sid} 读取真实作文题目与标题。"""
+    if not sid:
+        return "", ""
+    try:
+        ts_ms = int(time.time() * 1000)
+        url = f"{welearn_common.SUBJECT_AJAX_URL}?srcType=ajax&gss={quote(str(sid))}&nocache={ts_ms}"
+        resp = welearn_common.request_with_retry(
+            session,
+            "GET",
+            url,
+            headers=welearn_common.build_ajax_headers(referer),
+            stop_event=stop_event,
+            on_log=on_log,
+        )
+        data = welearn_common.response_json(resp)
+        if not isinstance(data, dict) or str(data.get("ret", "")) != "0" or not data.get("subject"):
+            return "", ""
+        subj = data["subject"]
+        if isinstance(subj, str):
+            return subj.strip(), ""
+        if isinstance(subj, dict):
+            parts: List[str] = []
+            title_out = ""
+            for k in ("exTitle", "Title", "title", "Content", "content", "Requirement", "requirement", "Question", "question", "Instruction", "instruction", "Hints", "hints", "Tips", "tips", "brief"):
+                v = subj.get(k)
+                if v:
+                    vs = str(v).strip()
+                    if not title_out and k.lower() in ("extitle", "title"):
+                        title_out = vs[:120]
+                    parts.append(f"{k}: {vs}")
+            return "\n".join(parts).strip(), title_out
+    except welearn_common.SessionExpiredError:
+        raise
+    except Exception:
+        return "", ""
+    return "", ""
+
+
+def _parse_punch_periods(html_text: str) -> List[Dict[str, str]]:
+    """解析 PunchTaskSubmit.aspx 的打卡周期列表。"""
+    text = html_text or ""
+    punch_ids = re.findall(r"""\bid\s*=\s*['"]punchId(\d+)['"]""", text, re.I)
+    periods: List[Dict[str, str]] = []
+    for idx, m in enumerate(
+        re.finditer(r"ChangePunchNo\(\s*this\s*,\s*\d+\s*,\s*(\d)\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*\)", text, re.I)
+    ):
+        pid = punch_ids[idx] if idx < len(punch_ids) else ""
+        periods.append({
+            "punch_id": pid,
+            "status": m.group(1),
+            "begin": m.group(2),
+            "end": m.group(3),
+            "task_end": m.group(4),
+        })
+    return periods
+
+
+def _parse_punch_dt(raw: str) -> Optional[datetime]:
+    s = (raw or "").strip().replace("/", "-")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _hidden_input_value(html_text: str, field_id: str) -> str:
+    m = re.search(
+        rf"""<input\b[^>]*\b(?:id|name)\s*=\s*['"]{re.escape(field_id)}['"][^>]*\bvalue\s*=\s*['"]([^'"]*)['"]""",
+        html_text or "",
+        re.I,
+    )
+    return m.group(1) if m else ""
 
 
 def _pick_best_form(

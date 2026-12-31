@@ -44,9 +44,11 @@ def test_combo_studies_then_submits_synced_completion():
     actions = [r[2]["action"] for r in fake.requests if r[1] == "https://welearn.sflep.com/Ajax/SCO.aspx"]
     assert actions.index("keepsco_with_getticket_with_updatecmitime") < actions.index("setscoinfo")
     assert actions.index("setscoinfo") < actions.index("savescoinfo160928")
+    assert "scoAddr" in actions
 
     set_post = [r[2] for r in fake.requests if r[2] and r[2].get("action") == "setscoinfo"][0]
     submitted = json.loads(set_post["data"].replace("[INTERACTIONINFO]", ""))["cmi"]
     assert int(submitted["session_time"]) >= 1
     assert submitted["score"]["raw"] == submitted["score"]["scaled"]
     assert 88 <= int(submitted["score"]["scaled"]) <= 96
+    assert "interactions_filled" in result and "interactions_empty" in result

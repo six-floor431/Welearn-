@@ -73,9 +73,17 @@ class TestFetchCourses:
     def test_returns_clist(self):
         fake = FakeSession()
         fake.routes["https://welearn.sflep.com/ajax/authCourse.aspx"] = FakeResponse(
-            json_data={"clist": [{"cid": 11, "per": 60, "name": "课程A"}]})
+            json_data={
+                "clist": [
+                    {"cid": 11, "per": 60, "name": "课程A"},
+                    {"id": 22, "per": 30, "coursename": "教材B"},
+                ]
+            }
+        )
         courses = welearn_common.fetch_courses(fake)
-        assert courses == [{"cid": 11, "per": 60, "name": "课程A"}]
+        assert [c["cid"] for c in courses] == ["11", "22"]
+        assert [c["name"] for c in courses] == ["课程A", "教材B"]
+        assert courses[0]["per"] == 60
 
     def test_empty_clist_raises(self):
         fake = FakeSession()
@@ -197,6 +205,130 @@ class TestSessionExpiryAndRecovery:
 
         logs = []
         courses = welearn_common.fetch_courses(wrapped, on_log=logs.append)
-        assert len(courses) == 1 and courses[0]["cid"] == 42
+        assert len(courses) == 1 and courses[0]["cid"] == "42"
         assert calls["n"] == 2
         assert any("自动重新登录" in m or "自动续期" in m for m in logs)
+
+
+class TestProxyAndFriendlyErrors:
+    def test_resolve_system_proxy_and_bypass(self, monkeypatch):
+        monkeypatch.setattr(
+            "urllib.request.getproxies",
+            lambda: {"https": "http://127.0.0.1:7897", "http": "http://127.0.0.1:7897", "ftp": "ftp://127.0.0.1:21"},
+        )
+        monkeypatch.setattr("urllib.request.proxy_bypass", lambda h: h == "bypass.example")
+        assert welearn_common._resolve_system_proxy("https://welearn.sflep.com/user/prelogin.aspx") == "http://127.0.0.1:7897"
+        assert welearn_common._resolve_system_proxy("http://127.0.0.1:8080/x") is None
+        assert welearn_common._resolve_system_proxy("https://localhost/x") is None
+        assert welearn_common._resolve_system_proxy("https://bypass.example/x") is None
+
+    def test_format_request_error_maps_go_tls_errors_cleanly(self):
+        dns_err = Exception(
+            'failed to do request: Get "https://welearn.sflep.com/user/prelogin.aspx?loginret=https://welearn.sflep.com/user/loginredirect.aspx": '
+            'dial tcp: lookup welearn.sflep.com: no such host'
+        )
+        msg_dns = welearn_common.format_request_error(dns_err, "https://welearn.sflep.com/user/prelogin.aspx")
+        assert "welearn.sflep.com" in msg_dns
+        assert "DNS 解析失败" in msg_dns
+        assert "未进入账号密码校验" in msg_dns
+        assert "dial tcp" not in msg_dns
+
+        msg_proxy = welearn_common.format_request_error(Exception("proxyconnect tcp: dial tcp 127.0.0.1:7897: connectex: refused"))
+        assert "代理" in msg_proxy and "未进入账号密码校验" in msg_proxy
+
+        msg_to = welearn_common.format_request_error(Exception("context deadline exceeded (Client.Timeout)"))
+        assert "超时" in msg_to
+
+        msg_ref = welearn_common.format_request_error(Exception("dial tcp 1.2.3.4:443: connectex: No connection could be made"))
+        assert "拒绝" in msg_ref
+
+        msg_rst = welearn_common.format_request_error(Exception("read tcp: wsarecv: An existing connection was forcibly closed"))
+        assert "中断" in msg_rst
+
+        msg_tls = welearn_common.format_request_error(Exception("x509: certificate signed by unknown authority"))
+        assert "HTTPS" in msg_tls or "证书" in msg_tls
+
+    def test_request_with_retry_dns_fails_fast_with_friendly_log(self):
+        calls = {"n": 0}
+        logs = []
+
+        class DnsFailSession:
+            def get(self, url, **kwargs):
+                calls["n"] += 1
+                raise RuntimeError(
+                    'failed to do request: Get "https://welearn.sflep.com/user/prelogin.aspx": '
+                    'dial tcp: lookup welearn.sflep.com: no such host'
+                )
+
+        with pytest.raises(welearn_common.WelearnError) as exc_info:
+            welearn_common.request_with_retry(
+                DnsFailSession(),
+                "GET",
+                "https://welearn.sflep.com/user/prelogin.aspx",
+                retries=3,
+                backoff=0.01,
+                on_log=logs.append,
+            )
+        assert calls["n"] == 2
+        assert "DNS 解析失败" in str(exc_info.value)
+        assert "未进入账号密码校验" in str(exc_info.value)
+        assert "dial tcp" not in str(exc_info.value)
+        assert any("DNS 解析失败" in m for m in logs)
+        assert not any("dial tcp" in m for m in logs)
+
+    def test_thread_safe_session_uses_proxy_and_falls_back_on_dead_proxy(self, monkeypatch):
+        seen_calls = []
+
+        class DummyTlsSession(welearn_common.tls_client.Session):
+            def __init__(self):
+                # 不初始化底层 Go DLL，仅验证代理调度逻辑
+                pass
+
+            def get(self, url, **kwargs):
+                seen_calls.append((url, kwargs.get("proxy")))
+                if kwargs.get("proxy") == "http://127.0.0.1:19999":
+                    raise RuntimeError(
+                        'failed to do request: Get "https://welearn.sflep.com/test": '
+                        'dial tcp 127.0.0.1:19999: connectex: No connection could be made because the target machine actively refused it.'
+                    )
+                return FakeResponse(status_code=200, text="DIRECT_OK")
+
+        monkeypatch.setattr(welearn_common, "_resolve_system_proxy", lambda _u: "http://127.0.0.1:19999")
+        wrapped = welearn_common.ThreadSafeSession(DummyTlsSession())
+        resp = wrapped.get("https://welearn.sflep.com/test", allow_redirects=False)
+        assert resp.text == "DIRECT_OK"
+        assert seen_calls == [
+            ("https://welearn.sflep.com/test", "http://127.0.0.1:19999"),
+            ("https://welearn.sflep.com/test", None),
+        ]
+        assert wrapped._proxy_disabled is True
+
+    def test_login_credential_errors_report_exact_server_msg_without_extra_retry(self):
+        # code == -1 且 msg 明确提示密码错误时立即失败，不空转重试 5 次
+        sess1 = make_login_session(code=-1)
+        login_posts = {"n": 0}
+
+        def bad_pwd_neg1(_m, _u, **_kw):
+            login_posts["n"] += 1
+            return FakeResponse(json_data={"code": -1, "msg": "用户名或密码错误"})
+
+        sess1.routes["https://sso.sflep.com/idsvr/account/login"] = bad_pwd_neg1
+        with pytest.raises(welearn_common.LoginError, match="用户名或密码错误"):
+            welearn_common.login(sess1, "u", "wrong")
+        assert login_posts["n"] == 1
+
+        # code == 1 时透传服务端具体提示
+        sess2 = make_login_session(code=1)
+        sess2.routes["https://sso.sflep.com/idsvr/account/login"] = FakeResponse(
+            json_data={"code": 1, "msg": "密码错误，还可尝试 3 次"}
+        )
+        with pytest.raises(welearn_common.LoginError, match="密码错误，还可尝试 3 次"):
+            welearn_common.login(sess2, "u", "wrong")
+
+        # prelogin DNS 错误不误报为密码错误
+        sess3 = FakeSession()
+        sess3.routes["https://welearn.sflep.com/user/prelogin.aspx"] = lambda *_a, **_kw: (_ for _ in ()).throw(
+            RuntimeError('dial tcp: lookup welearn.sflep.com: no such host')
+        )
+        with pytest.raises(welearn_common.WelearnError, match="未进入账号密码校验"):
+            welearn_common.login(sess3, "u", "pw")

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import math
+import tempfile
 import os
 import random
 import threading
@@ -93,6 +95,7 @@ class HumanBehaviorConfig:
     max_minutes_per_run: int = 60
     # 数据与过滤拟人化选项
     sync_session_time: bool = True          # 提交完成度时写入真实模拟作答耗时, 且 raw 与 scaled 同步
+    sync_interactions: bool = True          # 交卷时同步拉取课件题目并写入答题记录/交互明细(防止点进去答案空白)
     gaussian_sampling: bool = True          # 随机数采用截断正态分布(向均值聚集)
     skip_completed: bool = True             # 刷完成度时自动跳过已完成章节
     skip_sufficient_time: bool = False      # 刷时长时跳过已学时长已达标的章节
@@ -194,10 +197,19 @@ class HumanBehaviorConfig:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "HumanBehaviorConfig":
-        base = cls.from_preset(str(data.get("preset", "steady")))
-        valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
+        preset = data.get("preset", "steady")
+        if not isinstance(preset, str) or preset not in PRESET_META:
+            preset = "steady"
+        base = cls.from_preset(preset)
+        base.preset = preset
         for key, val in data.items():
-            if key in valid_fields:
+            if key == "preset" or key not in cls.__dataclass_fields__:
+                continue
+            default = getattr(base, key)
+            if isinstance(default, float):
+                if type(val) in (int, float) and math.isfinite(val):
+                    setattr(base, key, float(val))
+            elif type(val) is type(default):
                 setattr(base, key, val)
         base.serial_only = True  # 强制禁止一次性并发全刷
         base.validate()
@@ -362,12 +374,16 @@ class TaskController:
         self._skip_wait_event = threading.Event()
         self.on_progress = on_progress
         self.tick_seconds = tick_seconds
+        self._paused_at: Optional[float] = None
+        self._paused_seconds = 0.0
         self.started_at = time.monotonic()
 
     def reset_for_run(self) -> None:
         self.stop_event.clear()
         self.pause_event.clear()
         self._skip_wait_event.clear()
+        self._paused_at: Optional[float] = None
+        self._paused_seconds = 0.0
         self.started_at = time.monotonic()
 
     def is_stopped(self) -> bool:
@@ -378,21 +394,26 @@ class TaskController:
 
     def request_stop(self) -> None:
         self.stop_event.set()
-        self.pause_event.clear()
+        self.resume()
         self._skip_wait_event.set()
 
     def pause(self) -> None:
-        if not self.stop_event.is_set():
+        if not self.stop_event.is_set() and not self.pause_event.is_set():
+            self._paused_at = time.monotonic()
             self.pause_event.set()
 
     def resume(self) -> None:
+        if self._paused_at is not None:
+            self._paused_seconds += time.monotonic() - self._paused_at
+            self._paused_at = None
         self.pause_event.clear()
 
     def skip_current_wait(self) -> None:
         self._skip_wait_event.set()
 
     def elapsed_total(self) -> float:
-        return max(0.0, time.monotonic() - self.started_at)
+        now = self._paused_at if self._paused_at is not None else time.monotonic()
+        return max(0.0, now - self.started_at - self._paused_seconds)
 
     def emit(self, event: ProgressEvent) -> None:
         if self.on_progress is not None:
@@ -439,7 +460,10 @@ class TaskController:
                 return True, elapsed
 
             if self.pause_event.is_set():
-                if not self.wait_if_paused(base_event):
+                paused = ProgressEvent(**asdict(base_event)) if base_event is not None else None
+                if paused is not None:
+                    paused.step_elapsed, paused.step_total = elapsed, seconds
+                if not self.wait_if_paused(paused):
                     return False, elapsed
                 last_tick = time.monotonic()
                 continue
@@ -447,6 +471,8 @@ class TaskController:
             remain = seconds - elapsed
             step = min(self.tick_seconds, remain)
             time.sleep(step)
+            if self.pause_event.is_set() or self.stop_event.is_set():
+                continue
             now = time.monotonic()
             delta = max(0.0, now - last_tick)
             last_tick = now
@@ -495,6 +521,8 @@ def parse_cmi_seconds(value: Any) -> int:
     if value is None:
         return 0
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return 0
         return max(0, int(value))
     text = str(value).strip()
     if not text:
@@ -503,7 +531,7 @@ def parse_cmi_seconds(value: Any) -> int:
         parts = text.split(":")
         try:
             nums = [int(float(p)) for p in parts]
-        except ValueError:
+        except (ValueError, OverflowError):
             return 0
         if len(nums) == 3:
             return max(0, nums[0] * 3600 + nums[1] * 60 + nums[2])
@@ -512,7 +540,7 @@ def parse_cmi_seconds(value: Any) -> int:
         return 0
     try:
         return max(0, int(float(text)))
-    except ValueError:
+    except (ValueError, OverflowError):
         return 0
 
 
@@ -522,7 +550,6 @@ def _config_dir() -> Path:
         base = Path(appdata) / "WelearnJiefangHelper"
     else:
         base = Path.home() / ".welearn_jiefang_helper"
-    base.mkdir(parents=True, exist_ok=True)
     return base
 
 
@@ -571,8 +598,8 @@ class AppSettings:
         ai_raw = data.get("ai_assistant")
         safe_ai = {k: v for k, v in ai_raw.items() if k != "api_key"} if isinstance(ai_raw, dict) else {}
         return cls(
-            remember_username=bool(data.get("remember_username", True)),
-            last_username=str(data.get("last_username", "")),
+            remember_username=data.get("remember_username", True) is True,
+            last_username=str(data.get("last_username") or "") if data.get("remember_username", True) is True else "",
             last_mode=mode,
             last_accuracy_param=str(data.get("last_accuracy_param", "85,98")),
             last_time_param=str(data.get("last_time_param", "45,95")),
@@ -586,7 +613,7 @@ def load_settings(path: Optional[Path] = None) -> AppSettings:
     if not p.exists():
         return AppSettings()
     try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw = json.loads(p.read_text(encoding="utf-8-sig"))
         if isinstance(raw, dict):
             return AppSettings.from_dict(raw)
     except Exception:
@@ -594,32 +621,65 @@ def load_settings(path: Optional[Path] = None) -> AppSettings:
     return AppSettings()
 
 
+def _write_json(path: Path, content: Any) -> None:
+    """同目录写入临时文件，写完后再替换，不先截断原文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(content, ensure_ascii=False, indent=2, allow_nan=False)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as fp:
+            tmp_path = Path(fp.name)
+            fp.write(encoded)
+        tmp_path.replace(path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def save_settings(settings: AppSettings, path: Optional[Path] = None) -> None:
-    p = path or settings_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(settings.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_json(path or settings_path(), settings.to_dict())
+
+
+def _history_records(path: Path) -> List[Dict[str, Any]]:
+    if not path.exists():
+        return []
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw, list):
+        raise ValueError("历史记录格式错误")
+    result = []
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        for key in ("processed", "total", "succeed", "failed", "skipped", "simulated_seconds"):
+            if key in row:
+                try:
+                    row[key] = max(0, int(row[key]))
+                except (TypeError, ValueError, OverflowError):
+                    row[key] = 0
+        result.append(row)
+        if len(result) == 200:
+            break
+    return result
 
 
 def load_history(path: Optional[Path] = None) -> List[Dict[str, Any]]:
-    p = path or history_path()
-    if not p.exists():
-        return []
     try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            return raw[-200:]
-    except Exception:
-        pass
-    return []
+        return _history_records(path or history_path())
+    except (OSError, ValueError):
+        return []
 
 
 def append_history(record: Dict[str, Any], path: Optional[Path] = None) -> List[Dict[str, Any]]:
     p = path or history_path()
-    items = load_history(p)
-    items.insert(0, record)
-    items = items[:200]
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        items = _history_records(p)
+    except ValueError:
+        # 保留无法解析的原件供恢复，不能因新任务结束而直接覆盖。
+        import shutil
+        shutil.copy2(p, p.with_name(f"{p.stem}.invalid-{time.time_ns()}.json"))
+        items = []
+    items = [record, *items[:199]]
+    _write_json(p, items)
     return items
 
 

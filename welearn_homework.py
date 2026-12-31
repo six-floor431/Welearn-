@@ -1,9 +1,9 @@
 """老师发布作业任务拟人化串行引擎: 支持课程「任务/作业」页签的自动拉取与拟人化串行完成。"""
 from __future__ import annotations
 
-import json
 import random
 import threading
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import welearn_common
@@ -17,7 +17,15 @@ from behavior import (
     format_duration,
     parse_cmi_seconds,
 )
-from welearn_accuracy import AJAX_URL, build_sco_payload
+from welearn_accuracy import (
+    AJAX_URL,
+    build_sco_payload,
+    handle_auto_commit_if_needed,
+    resolve_sco_interactions,
+    resubmit_on_swallowed_interactions,
+    submit_sco_info_with_fallback,
+    verify_sco_interactions_persisted,
+)
 from welearn_common import SessionExpiredError, WelearnError
 
 
@@ -107,7 +115,9 @@ class HomeworkTask:
         )
 
     def _post_ajax(self, data: dict, headers: dict):
-        return welearn_common.request_with_retry(
+        if not self.controller.wait_if_paused():
+            raise WelearnError("已停止")
+        resp = welearn_common.request_with_retry(
             self.session,
             "POST",
             AJAX_URL,
@@ -116,6 +126,9 @@ class HomeworkTask:
             stop_event=self.stop_event,
             on_log=self.on_log,
         )
+        if welearn_common.is_session_expired_response(resp):
+            raise SessionExpiredError("登录会话已过期，请重新登录")
+        return resp
 
     def _sample_int_param(self, param: Any, default: int) -> int:
         if param is None:
@@ -146,7 +159,7 @@ class HomeworkTask:
         for task in selected_tasks:
             if self._stopped():
                 break
-            tid = str(task.get("taskid") or "")
+            tid = str(task.get("_row_key") or task.get("taskid") or "")
             title = str(task.get("title") or f"作业 #{tid}")
 
             items: Optional[List[dict]] = None
@@ -167,11 +180,18 @@ class HomeworkTask:
                     unsupported_titles.append(title)
                     continue
 
+            wanted_scos = None
+            if selected_items_map and tid in selected_items_map:
+                wanted_scos = {str(v) for v in selected_items_map[tid]}
+                if not wanted_scos or not items:
+                    unsupported_titles.append(title)
+                    self.on_log(f"[警告] 作业「{title}」找不到所选条目，请刷新后重选")
+                    continue
             if not items:
                 cat = str(task.get("category") or "")
                 if cat in ("exam", "writing", "oral", "discuss", "attachment", "external"):
                     cat_label = welearn_common.TASK_CATEGORY_LABELS.get(cat, "扩展作业")
-                    ext_complete = bool(task.get("completed"))
+                    ext_complete = welearn_common.completion_state(task.get("completed")) is True
                     queue.append((
                         task,
                         {
@@ -193,13 +213,17 @@ class HomeworkTask:
                 unsupported_titles.append(title)
                 continue
 
-            wanted_scos = set(selected_items_map.get(tid, [])) if (selected_items_map and tid in selected_items_map) else None
+            found = set()
             task_entries: List[Tuple[dict, dict]] = []
             for item in items:
-                scoid = str(item.get("id") or "")
-                if wanted_scos and scoid not in wanted_scos:
+                scoid = str(item.get("id") or "").strip() if isinstance(item, dict) else ""
+                if not scoid or scoid in found or (wanted_scos is not None and scoid not in wanted_scos):
                     continue
+                found.add(scoid)
                 task_entries.append((task, item))
+            if not found or (wanted_scos and found != wanted_scos):
+                unsupported_titles.append(title)
+                self.on_log(f"[警告] 作业「{title}」有无法匹配的条目，请刷新后核对")
 
             if self.behavior.order_mode == "shuffle_unit" and len(task_entries) > 1:
                 random.shuffle(task_entries)
@@ -233,7 +257,16 @@ class HomeworkTask:
         way2_succeed = way2_failed = 0
         time_succeed = time_failed = 0
         extended_succeed = extended_failed = 0
+        interactions_filled = interactions_empty = 0
         skipped = 0
+        draft_only = 0
+        skip_reasons: Dict[str, int] = {}
+
+        def note_skip(reason: str) -> None:
+            nonlocal skipped
+            skipped += 1
+            skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+
         processed_active = 0
         total_simulated_seconds = 0
         stopped_by_quota = False
@@ -301,9 +334,13 @@ class HomeworkTask:
                 stopped_by_quota = True
                 break
 
-            is_complete = bool(item.get("complete")) or ("未" not in str(item.get("iscomplete", "未")))
+            if not welearn_common.is_open(item):
+                note_skip("未开放")
+                self.on_log(f"[跳过] 未开放作业条目: {task_title} / {loc}")
+                continue
+            is_complete = welearn_common.completion_state(item.get("complete", item.get("iscomplete")))
             if sub_mode in ("accuracy", "combo") and self.behavior.skip_completed and is_complete:
-                skipped += 1
+                note_skip("已完成")
                 self.on_log(f"[跳过] 已完成作业条目: {task_title} / {loc} ({item.get('status', '')})")
                 self.controller.emit(ProgressEvent(
                     phase="answering",
@@ -367,11 +404,15 @@ class HomeworkTask:
                     total_simulated_seconds += int(ext_res.get("elapsed", 0))
                     if ext_res.get("draft_path"):
                         draft_paths.append(str(ext_res["draft_path"]))
-                    if ext_res.get("blocked_by_captcha"):
+                    if ext_res.get("blocked_by_captcha") or str(ext_res.get("message", "")).startswith("触发强制人机校验"):
                         captcha_blocked.append(f"{task_title}: {ext_res.get('message', '')}")
-                        skipped += 1
+                        note_skip("需要手动验证")
+                        break
                     elif ext_res.get("skipped"):
-                        skipped += 1
+                        note_skip("未执行")
+                    elif ext_res.get("draft_only"):
+                        draft_only += 1
+                        processed_active += 1
                     elif ext_res.get("ok"):
                         extended_succeed += 1
                         if sub_mode == "time":
@@ -477,19 +518,15 @@ class HomeworkTask:
                     pass
 
             if tid:
-                sco_headers = {
-                    "Referer": (
-                        f"https://welearn.sflep.com/student/StudyCourse.aspx"
-                        f"?tid={tid}&cid={item_cid}&classid={self.classid}&sco={scoid}"
-                    )
-                }
+                sco_headers = welearn_common.build_ajax_headers(
+                    f"https://welearn.sflep.com/student/StudyCourse.aspx"
+                    f"?tid={tid}&cid={item_cid}&classid={self.classid}&sco={scoid}"
+                )
             else:
-                sco_headers = {
-                    "Referer": (
-                        f"https://welearn.sflep.com/Student/StudyCourse.aspx"
-                        f"?cid={item_cid}&classid={self.classid}&sco={scoid}"
-                    )
-                }
+                sco_headers = welearn_common.build_ajax_headers(
+                    f"https://welearn.sflep.com/Student/StudyCourse.aspx"
+                    f"?cid={item_cid}&classid={self.classid}&sco={scoid}"
+                )
             common_data = {"uid": self.uid, "cid": item_cid, "scoid": scoid}
 
             if sub_mode == "accuracy":
@@ -514,43 +551,54 @@ class HomeworkTask:
                 )
 
             item_skipped_early = False
+            w1 = None
             try:
                 orig_crate = ""
                 orig_cstatus = "not_attempted"
                 orig_progress = "0"
                 total_time_raw = "0"
                 session_time_raw = "0"
+                existing_cmi: Optional[dict] = None
+                existing_adl: Optional[dict] = None
+                existing_cci: Optional[dict] = None
+                existing_inter_info = ""
                 existing_sec = parse_cmi_seconds(item.get("learntime", 0))
+                timelimitsec = 0
+                hb_extra: Dict[str, str] = {"endcaltime": "false"}
                 need_hb = (sub_mode in ("time", "combo")) or (dwell_seconds >= self.behavior.heartbeat_min)
+
+                def _capture_timelimit(resp: Any) -> None:
+                    nonlocal timelimitsec
+                    if timelimitsec <= 0:
+                        tl_val = welearn_common.extract_startsco_timelimitsec(resp)
+                        if tl_val > 0:
+                            timelimitsec = tl_val
+                            hb_extra["timelimitsec"] = str(timelimitsec)
 
                 def _parse_cmi_from_response(resp: Any) -> None:
                     nonlocal orig_crate, orig_cstatus, orig_progress
                     nonlocal total_time_raw, session_time_raw, existing_sec
-                    try:
-                        comment = resp.json().get("comment", "")
-                    except Exception:
-                        comment = ""
-                    if isinstance(comment, str) and "cmi" in comment:
-                        cmi = json.loads(comment).get("cmi", {})
-                        if isinstance(cmi, dict):
-                            score_obj = cmi.get("score")
-                            if isinstance(score_obj, dict):
-                                orig_crate = str(score_obj.get("scaled", ""))
-                            orig_cstatus = str(cmi.get("completion_status", orig_cstatus))
-                            orig_progress = str(cmi.get("progress_measure", orig_progress))
-                            total_time_raw = str(cmi.get("total_time", existing_sec))
-                            session_time_raw = str(cmi.get("session_time", "0"))
-                            existing_sec = max(existing_sec, parse_cmi_seconds(total_time_raw))
+                    nonlocal existing_cmi, existing_adl, existing_cci, existing_inter_info
+                    existing_cmi, existing_adl, existing_cci, existing_inter_info = (
+                        welearn_common.read_sco_state(resp)
+                    )
+                    score_obj = existing_cmi.get("score")
+                    if isinstance(score_obj, dict):
+                        orig_crate = str(score_obj.get("scaled", ""))
+                    orig_cstatus = str(existing_cmi.get("completion_status") or orig_cstatus)
+                    orig_progress = str(existing_cmi.get("progress_measure") or orig_progress)
+                    total_time_raw = str(existing_cmi.get("total_time") or existing_sec)
+                    session_time_raw = str(existing_cmi.get("session_time") or "0")
+                    existing_sec = max(existing_sec, parse_cmi_seconds(total_time_raw))
 
                 if sub_mode == "time":
                     info_resp = self._post_ajax({**common_data, "action": "getscoinfo_v7"}, sco_headers)
-                    if welearn_common.is_session_expired_response(info_resp):
-                        raise SessionExpiredError("登录会话已过期，请重新登录")
+                    _capture_timelimit(info_resp)
                     if "学习数据不正确" in (getattr(info_resp, "text", "") or ""):
-                        self._post_ajax({**common_data, "action": "startsco160928"}, sco_headers)
+                        start_resp = self._post_ajax({**common_data, "tid": "-1", "action": "startsco160928"}, sco_headers)
+                        _capture_timelimit(start_resp)
                         info_resp = self._post_ajax({**common_data, "action": "getscoinfo_v7"}, sco_headers)
-                        if welearn_common.is_session_expired_response(info_resp):
-                            raise SessionExpiredError("登录会话已过期，请重新登录")
+                        _capture_timelimit(info_resp)
                         if "学习数据不正确" in (getattr(info_resp, "text", "") or ""):
                             time_failed += 1
                             processed_active += 1
@@ -564,7 +612,7 @@ class HomeworkTask:
                             self.behavior.skip_sufficient_time
                             and existing_sec >= self.behavior.min_existing_seconds
                         ):
-                            skipped += 1
+                            note_skip("时长达标")
                             item_skipped_early = True
                             self.on_log(
                                 f"[跳过] 作业已有时长已达标({existing_sec}s >= {self.behavior.min_existing_seconds}s): "
@@ -574,6 +622,7 @@ class HomeworkTask:
                             self._post_ajax(
                                 {
                                     **common_data,
+                                    **hb_extra,
                                     "action": "keepsco_with_getticket_with_updatecmitime",
                                     "session_time": session_time_raw,
                                     "total_time": total_time_raw,
@@ -581,30 +630,36 @@ class HomeworkTask:
                                 sco_headers,
                             )
                 else:
-                    start_resp = self._post_ajax({**common_data, "action": "startsco160928"}, sco_headers)
-                    if welearn_common.is_session_expired_response(start_resp):
-                        raise SessionExpiredError("登录会话已过期，请重新登录")
-                    if need_hb:
+                    start_resp = self._post_ajax({**common_data, "tid": "-1", "action": "startsco160928"}, sco_headers)
+                    _capture_timelimit(start_resp)
+                    if need_hb or self.behavior.sync_interactions:
                         try:
                             info_resp = self._post_ajax({**common_data, "action": "getscoinfo_v7"}, sco_headers)
+                            _capture_timelimit(info_resp)
                             if "学习数据不正确" in (getattr(info_resp, "text", "") or ""):
-                                self._post_ajax({**common_data, "action": "startsco160928"}, sco_headers)
+                                start_resp2 = self._post_ajax({**common_data, "tid": "-1", "action": "startsco160928"}, sco_headers)
+                                _capture_timelimit(start_resp2)
                                 info_resp = self._post_ajax({**common_data, "action": "getscoinfo_v7"}, sco_headers)
+                                _capture_timelimit(info_resp)
                             _parse_cmi_from_response(info_resp)
-                            self._post_ajax(
-                                {
-                                    **common_data,
-                                    "action": "keepsco_with_getticket_with_updatecmitime",
-                                    "session_time": session_time_raw,
-                                    "total_time": total_time_raw,
-                                },
-                                sco_headers,
-                            )
+                            if need_hb:
+                                self._post_ajax(
+                                    {
+                                        **common_data,
+                                        **hb_extra,
+                                        "action": "keepsco_with_getticket_with_updatecmitime",
+                                        "session_time": session_time_raw,
+                                        "total_time": total_time_raw,
+                                    },
+                                    sco_headers,
+                                )
+                        except SessionExpiredError:
+                            raise
                         except WelearnError:
                             if self._stopped():
                                 break
                         except Exception as hb_init_err:
-                            self.on_log(f"[警告] 作业保活初始化波动({hb_init_err})，继续执行")
+                            self.on_log(f"[警告] 作业读取已有记录/保活初始化波动({hb_init_err})，继续执行")
 
                 if item_skipped_early:
                     ok_counter = time_succeed if sub_mode == "time" else way2_succeed
@@ -634,18 +689,23 @@ class HomeworkTask:
                         if need_hb and sec >= hb_state["next"]:
                             hb_state["count"] += 1
                             try:
-                                self._post_ajax(
+                                hb_resp = self._post_ajax(
                                     {
                                         **common_data,
+                                        **hb_extra,
                                         "action": "keepsco_with_getticket_with_updatecmitime",
                                         "session_time": format_cmi_time(sec, session_time_raw),
                                         "total_time": format_cmi_time(existing_sec + sec, total_time_raw),
                                     },
                                     sco_headers,
                                 )
+                                srv_sec = welearn_common.extract_sco_accepted_seconds(hb_resp)
+                                srv_note = f" | 服务端确认 +{srv_sec}s" if srv_sec is not None else ""
                                 self.on_log(
-                                    f"[心跳] 作业「{loc}」已驻留 {sec}/{dwell_seconds} 秒 (第 {hb_state['count']} 次保活)"
+                                    f"[心跳] 作业「{loc}」已驻留 {sec}/{dwell_seconds} 秒 (第 {hb_state['count']} 次保活{srv_note})"
                                 )
+                            except SessionExpiredError:
+                                raise
                             except Exception as hb_err:
                                 self.on_log(f"[警告] 作业心跳波动({hb_err})，已忽略")
                             hb_state["next"] = sec + self.behavior.sample_int(
@@ -683,17 +743,18 @@ class HomeworkTask:
                         if sub_mode == "time" and self.behavior.save_on_stop and actual_sec >= 5:
                             try:
                                 # 停止状态下 stop_event 已置位，直接经 session.post 落盘已学进度
-                                self.session.post(
+                                heartbeat = self.session.post(
                                     AJAX_URL,
                                     data={
                                         **common_data,
+                                        **hb_extra,
                                         "action": "keepsco_with_getticket_with_updatecmitime",
                                         "session_time": format_cmi_time(actual_sec, session_time_raw),
                                         "total_time": format_cmi_time(existing_sec + actual_sec, total_time_raw),
                                     },
                                     headers=sco_headers,
                                 )
-                                self.session.post(
+                                saved = self.session.post(
                                     AJAX_URL,
                                     data={
                                         **common_data,
@@ -703,9 +764,12 @@ class HomeworkTask:
                                         "status": "unknown",
                                         "progress": orig_progress,
                                         "trycount": "0",
+                                        "endcaltime": "false",
                                     },
                                     headers=sco_headers,
                                 )
+                                if not all(welearn_common.response_ret_ok(r, allow_empty=True) for r in (heartbeat, saved)):
+                                    raise WelearnError("服务器未确认停止时保存的结果")
                                 self.on_log(f"[保护] 作业「{loc}」停止前已保存 {actual_sec} 秒学习时长")
                             except Exception as save_err:
                                 self.on_log(f"[警告] 作业停止保存进度失败: {save_err}")
@@ -717,6 +781,7 @@ class HomeworkTask:
                         self._post_ajax(
                             {
                                 **common_data,
+                                **hb_extra,
                                 "action": "keepsco_with_getticket_with_updatecmitime",
                                 "session_time": format_cmi_time(actual_sec, session_time_raw),
                                 "total_time": format_cmi_time(existing_sec + actual_sec, total_time_raw),
@@ -739,11 +804,10 @@ class HomeworkTask:
                             "status": "unknown",
                             "progress": orig_progress,
                             "trycount": "0",
+                            "endcaltime": "false",
                         },
                         sco_headers,
                     )
-                    if welearn_common.is_session_expired_response(r_save):
-                        raise SessionExpiredError("登录会话已过期，请重新登录")
                     save_ok = _response_ret_ok(r_save, allow_empty=True)
                     if save_ok:
                         time_succeed += 1
@@ -758,6 +822,7 @@ class HomeworkTask:
                         self._post_ajax(
                             {
                                 **common_data,
+                                **hb_extra,
                                 "action": "keepsco_with_getticket_with_updatecmitime",
                                 "session_time": format_cmi_time(actual_sec, session_time_raw),
                                 "total_time": format_cmi_time(existing_sec + actual_sec, total_time_raw),
@@ -773,14 +838,19 @@ class HomeworkTask:
                         if not ok:
                             break
 
-                    interactions_json, interaction_info = welearn_common.fetch_sco_interactions(
+                    interactions_json, interaction_info, inter_status, inter_cnt = resolve_sco_interactions(
                         self.session,
                         item_cid,
                         scoid,
                         crate,
                         referer=sco_headers["Referer"],
+                        enabled=self.behavior.sync_interactions,
+                        existing_cmi=existing_cmi,
+                        existing_inter_info=existing_inter_info,
                         stop_event=self.stop_event,
+                        on_log=self.on_log,
                     )
+                    submit_ts = str(int(time.time() * 1000))
                     payload = build_sco_payload(
                         crate=crate,
                         session_seconds=actual_sec,
@@ -788,54 +858,109 @@ class HomeworkTask:
                         sync_time=self.behavior.sync_session_time,
                         interactions=interactions_json,
                         interaction_info=interaction_info,
+                        existing_cmi=existing_cmi,
+                        existing_adl=existing_adl,
+                        existing_cci=existing_cci,
+                        existing_interaction_info=existing_inter_info,
+                        submit_time=submit_ts,
                     )
-                    r1 = self._post_ajax(
-                        {
-                            **common_data,
-                            "action": "setscoinfo",
-                            "data": payload,
-                            "isend": "False",
-                        },
+                    w1, w1_strategy, w1_detail = submit_sco_info_with_fallback(
+                        self._post_ajax,
+                        common_data,
+                        payload,
                         sco_headers,
+                        has_interactions=bool(interactions_json),
+                        label=f"{task_title} / {loc}",
+                        on_log=self.on_log,
                     )
-                    if welearn_common.is_session_expired_response(r1):
-                        raise SessionExpiredError("登录会话已过期，请重新登录")
-                    w1 = _response_ret_ok(r1)
+                    persisted_ok: Optional[bool] = None
+                    if w1 and inter_status == "fetched":
+                        persisted_ok, w1_strategy, payload = resubmit_on_swallowed_interactions(
+                            self._post_ajax,
+                            common_data,
+                            payload,
+                            sco_headers,
+                            used_strategy=w1_strategy,
+                            expected_submit_time=submit_ts,
+                            label=f"{task_title} / {loc}",
+                            on_log=self.on_log,
+                        )
                     way1_succeed += 1 if w1 else 0
                     way1_failed += 0 if w1 else 1
+                    if w1:
+                        if inter_status in ("fetched", "preserved") and persisted_ok is not False:
+                            interactions_filled += 1
+                        elif inter_status == "empty" or persisted_ok is False:
+                            interactions_empty += 1
+                    elif inter_status in ("fetched", "preserved"):
+                        detail_msg = f"({w1_detail})" if w1_detail else ""
+                        self.on_log(
+                            f"[警告] 作业「{task_title} / {loc}」答题记录写入(方式1)未被服务器接收{detail_msg}，点开对应题目可能无答案显示！"
+                        )
 
                     if jitter > 0:
                         ok, _ = self.controller.sleep_interruptible(jitter * 0.5, allow_skip=False)
                         if not ok:
                             break
 
-                    r2 = self._post_ajax(
-                        {
-                            **common_data,
-                            "action": "savescoinfo160928",
-                            "progress": "100",
-                            "crate": crate,
-                            "status": "unknown",
-                            "cstatus": "completed",
-                            "trycount": "0",
-                        },
-                        sco_headers,
-                    )
-                    if welearn_common.is_session_expired_response(r2):
-                        raise SessionExpiredError("登录会话已过期，请重新登录")
-                    w2 = _response_ret_ok(r2)
-                    way2_succeed += 1 if w2 else 0
-                    way2_failed += 0 if w2 else 1
+                    save_params = {
+                        "tid": "-1",
+                        "progress": "100",
+                        "crate": crate,
+                        "status": "unknown",
+                        "cstatus": "completed",
+                        "trycount": "0",
+                        "session_time": str(actual_sec),
+                        "total_time": str(existing_sec + actual_sec),
+                        "endcaltime": "false",
+                    }
+                    if not w1 and inter_status in ("fetched", "preserved"):
+                        w2 = False
+                        way2_failed += 1
+                        self.on_log(
+                            f"[保护] 作业「{task_title} / {loc}」因答题记录未能写入服务器，已跳过完成度标记(避免显示已完成却答案空白)"
+                        )
+                    else:
+                        r2 = self._post_ajax(
+                            {
+                                **common_data,
+                                **save_params,
+                                "action": "savescoinfo160928",
+                            },
+                            sco_headers,
+                        )
+                        w2 = _response_ret_ok(r2)
+                        if w2:
+                            triggered, confirm_ok = handle_auto_commit_if_needed(
+                                r2, self._post_ajax, common_data, payload, save_params, sco_headers,
+                                label=f"{task_title} / {loc}", on_log=self.on_log,
+                            )
+                            if triggered and not confirm_ok:
+                                w2 = False
+                        way2_succeed += 1 if w2 else 0
+                        way2_failed += 0 if w2 else 1
+                        if not w2:
+                            self.on_log(
+                                f"[警告] 作业「{task_title} / {loc}」完成度提交(方式2)被拒({welearn_common.describe_server_rejection(r2)})"
+                            )
                     processed_active += 1
+                    if inter_status == "fetched":
+                        inter_note = f"答题记录:{inter_cnt}题"
+                    elif inter_status == "preserved":
+                        inter_note = f"保留原记录:{inter_cnt}题"
+                    elif inter_status == "empty":
+                        inter_note = "答题记录:未提取到(点开可能空白)"
+                    else:
+                        inter_note = "答题记录:未同步"
                     self.on_log(
-                        f"[交卷] 作业「{task_title} / {loc}」| 正确率 {crate:>3}% | 停留 {actual_sec}s | "
+                        f"[交卷] 作业「{task_title} / {loc}」| 正确率 {crate:>3}% | 停留 {actual_sec}s | {inter_note} | "
                         f"方式1:{'成功' if w1 else '失败'} / 方式2:{'成功' if w2 else '失败'}"
                     )
             except SessionExpiredError as e:
                 if sub_mode == "time":
                     time_failed += 1
                 else:
-                    way1_failed += 1
+                    way1_failed += int(w1 is None)
                     way2_failed += 1
                 processed_active += 1
                 errors.append(f"{task_title}/{loc}: {e}")
@@ -848,7 +973,7 @@ class HomeworkTask:
                 if sub_mode == "time":
                     time_failed += 1
                 else:
-                    way1_failed += 1
+                    way1_failed += int(w1 is None)
                     way2_failed += 1
                 processed_active += 1
                 errors.append(f"{task_title}/{loc}: {e}")
@@ -857,7 +982,7 @@ class HomeworkTask:
                 if sub_mode == "time":
                     time_failed += 1
                 else:
-                    way1_failed += 1
+                    way1_failed += int(w1 is None)
                     way2_failed += 1
                 processed_active += 1
                 errors.append(f"{task_title}/{loc}: {e}")
@@ -941,7 +1066,7 @@ class HomeworkTask:
 
         if (
             processed_active == 0
-            and skipped > 0
+            and skipped > 0 and skip_reasons.get("已完成") == skipped
             and not self._stopped()
             and sub_mode in ("accuracy", "combo")
             and self.behavior.skip_completed
@@ -951,7 +1076,7 @@ class HomeworkTask:
             )
         elif (
             processed_active == 0
-            and skipped > 0
+            and skipped > 0 and skip_reasons.get("时长达标") == skipped
             and not self._stopped()
             and sub_mode == "time"
             and self.behavior.skip_sufficient_time
@@ -965,7 +1090,7 @@ class HomeworkTask:
         self.controller.emit(ProgressEvent(
             phase="done",
             phase_label="老师作业任务已结束",
-            completed_count=total_count if not self._stopped() and not stopped_by_quota else processed_active + skipped,
+            completed_count=processed_active + skipped,
             total_count=total_count,
             succeeded=ok_final,
             failed=fail_final,
@@ -979,14 +1104,19 @@ class HomeworkTask:
             "total": total_count,
             "processed": processed_active,
             "skipped": skipped,
+            "skip_reasons": skip_reasons,
+            "draft_only": draft_only,
             "succeed": time_succeed if sub_mode == "time" else way2_succeed,
             "failed": time_failed if sub_mode == "time" else way2_failed,
             "way1_succeed": way1_succeed,
             "way1_failed": way1_failed,
+            "partial_failure": way1_failed > 0 and way2_succeed > 0,
             "way2_succeed": way2_succeed,
             "way2_failed": way2_failed,
             "extended_succeed": extended_succeed,
             "extended_failed": extended_failed,
+            "interactions_filled": interactions_filled,
+            "interactions_empty": interactions_empty,
             "draft_paths": draft_paths,
             "captcha_blocked": captcha_blocked,
             "unsupported_tasks": unsupported_titles,

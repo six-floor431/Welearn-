@@ -38,7 +38,9 @@ class TestSerialExecutionAndBehavior:
     def test_strictly_serial_no_concurrent_overlap(self):
         """验证彻底杜绝一次性同步并发全刷: 第1小节 savesco 必须早于第2小节 getscoinfo_v7。"""
         fake = FakeSession()
-        fake.routes["https://welearn.sflep.com/Ajax/SCO.aspx"] = ok_ajax_response()
+        fake.routes["https://welearn.sflep.com/Ajax/SCO.aspx"] = lambda url, data: (
+            ok_ajax_response() if data["action"] == "getscoinfo_v7" else FakeResponse(json_data={"ret": 0})
+        )
         chapters = [
             {"id": 101, "location": "A", "learntime": 0, "isvisible": "true"},
             {"id": 102, "location": "B", "learntime": 0, "isvisible": "true"},
@@ -60,7 +62,9 @@ class TestSerialExecutionAndBehavior:
 
     def test_skip_sufficient_time_sections(self):
         fake = FakeSession()
-        fake.routes["https://welearn.sflep.com/Ajax/SCO.aspx"] = ok_ajax_response()
+        fake.routes["https://welearn.sflep.com/Ajax/SCO.aspx"] = lambda url, data: (
+            ok_ajax_response() if data["action"] == "getscoinfo_v7" else FakeResponse(json_data={"ret": 0})
+        )
         chapters = [
             {"id": 1, "location": "DoneTime", "learntime": 180, "isvisible": "true"},
             {"id": 2, "location": "NeedTime", "learntime": 15, "isvisible": "true"},
@@ -86,7 +90,9 @@ class TestSerialExecutionAndBehavior:
 
     def test_stop_interrupts_quickly(self):
         fake = FakeSession()
-        fake.routes["https://welearn.sflep.com/Ajax/SCO.aspx"] = ok_ajax_response()
+        fake.routes["https://welearn.sflep.com/Ajax/SCO.aspx"] = lambda url, data: (
+            ok_ajax_response() if data["action"] == "getscoinfo_v7" else FakeResponse(json_data={"ret": 0})
+        )
         chapters = [{"id": 1, "location": "A", "learntime": 0, "isvisible": "true"},
                     {"id": 2, "location": "B", "learntime": 0, "isvisible": "true"}]
         task = make_task(fake, chapters)
@@ -105,8 +111,9 @@ class TestSerialExecutionAndBehavior:
     def test_missing_cmi_subkeys_do_not_crash(self):
         """cmi 字段不完整（缺 score/progress_measure/session_time）时不得触发 KeyError。"""
         fake = FakeSession()
-        fake.routes["https://welearn.sflep.com/Ajax/SCO.aspx"] = FakeResponse(
-            json_data={"comment": json.dumps({"cmi": {"completion_status": "incomplete"}})}
+        fake.routes["https://welearn.sflep.com/Ajax/SCO.aspx"] = lambda url, data: (
+            FakeResponse(json_data={"comment": {"cmi": {"completion_status": "incomplete"}}})
+            if data["action"] == "getscoinfo_v7" else FakeResponse(json_data={"ret": 0})
         )
         chapters = [{"id": 201, "location": "PartialCmi", "learntime": 0, "isvisible": "true"}]
         task = make_task(fake, chapters)
@@ -118,7 +125,7 @@ class TestSerialExecutionAndBehavior:
         """savescoinfo160928 返回非 0 ret 时必须记为失败而非虚假成功。"""
         fake = FakeSession()
 
-        def handler(_m, _u, data, _p, _h):
+        def handler(_url, data):
             if data and data.get("action") == "savescoinfo160928":
                 return FakeResponse(json_data={"ret": 1, "mess": "保存被拒"})
             return ok_ajax_response()
@@ -127,6 +134,7 @@ class TestSerialExecutionAndBehavior:
         chapters = [{"id": 202, "location": "RejectedSave", "learntime": 0, "isvisible": "true"}]
         task = make_task(fake, chapters)
         result = task.run(1, 1)
+        assert fake.requests[-1][2]["action"] == "savescoinfo160928"
         assert result["succeed"] == 0
         assert result["failed"] == 1
 

@@ -320,9 +320,13 @@ class StrategyPage(QWidget):
         self.sync_time_sw.toggled.connect(self._on_field_edited)
         grid.addWidget(self._switch_row("交卷写入真实作答耗时与匹配分值", "避免 session_time 恒为 0 与 raw 固定 100", self.sync_time_sw), 1, 0, 1, 2)
 
+        self.sync_inter_sw = ToggleSwitch(True, card)
+        self.sync_inter_sw.toggled.connect(self._on_field_edited)
+        grid.addWidget(self._switch_row("交卷同步写入答题记录(推荐)", "拉取课件题目明细并保留原记录，防止点开答案空白", self.sync_inter_sw), 2, 0, 1, 2)
+
         self.gauss_sw = ToggleSwitch(True, card)
         self.gauss_sw.toggled.connect(self._on_field_edited)
-        grid.addWidget(self._switch_row("启用正态分布采样(推荐)", "时长与正确率更自然地集中在区间中部", self.gauss_sw), 2, 0, 1, 2)
+        grid.addWidget(self._switch_row("启用正态分布采样(推荐)", "时长与正确率更自然地集中在区间中部", self.gauss_sw), 3, 0, 1, 2)
 
         # 右半列
         self.skip_done_sw = ToggleSwitch(True, card)
@@ -393,6 +397,7 @@ class StrategyPage(QWidget):
             self.hb_min.setValue(self._config.heartbeat_min)
             self.hb_max.setValue(self._config.heartbeat_max)
             self.sync_time_sw.setChecked(self._config.sync_session_time)
+            self.sync_inter_sw.setChecked(self._config.sync_interactions)
             self.gauss_sw.setChecked(self._config.gaussian_sampling)
             self.skip_done_sw.setChecked(self._config.skip_completed)
             self.save_stop_sw.setChecked(self._config.save_on_stop)
@@ -468,6 +473,7 @@ class StrategyPage(QWidget):
             self._config.heartbeat_min = self.hb_min.value()
             self._config.heartbeat_max = self.hb_max.value()
             self._config.sync_session_time = self.sync_time_sw.isChecked()
+            self._config.sync_interactions = self.sync_inter_sw.isChecked()
             self._config.gaussian_sampling = self.gauss_sw.isChecked()
             self._config.skip_completed = self.skip_done_sw.isChecked()
             self._config.save_on_stop = self.save_stop_sw.isChecked()

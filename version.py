@@ -2,6 +2,6 @@
 
 APP_NAME = "Welearn解放助手"
 APP_TITLE = "Welearn解放助手 · 拟人化学习桌面端"
-__version__ = "1.1.1"
+__version__ = "1.2.7"
 PROJECT_URL = "https://github.com/six-floor431/Welearn-"
 PROJECT_REPO_LABEL = "github.com/six-floor431/Welearn-"

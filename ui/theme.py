@@ -213,13 +213,34 @@ QSpinBox, QDoubleSpinBox {
     padding-right: 6px;
 }
 
+QComboBox {
+    padding-right: 28px;
+}
+
 QComboBox::drop-down {
     subcontrol-origin: padding;
     subcontrol-position: top right;
     width: 26px;
     border: none;
+    border-left: 1px solid #E2E8F0;
     border-top-right-radius: 8px;
     border-bottom-right-radius: 8px;
+}
+
+QComboBox::drop-down:hover {
+    background-color: #F1F5F9;
+}
+
+QComboBox::down-arrow {
+    width: 0;
+    height: 0;
+    border-left: 5px solid transparent;
+    border-right: 5px solid transparent;
+    border-top: 6px solid #475569;
+}
+
+QComboBox::down-arrow:disabled {
+    border-top-color: #94A3B8;
 }
 
 QComboBox QAbstractItemView {
@@ -277,7 +298,7 @@ QPushButton#RunBtn {
     background-color: #059669;
     color: #FFFFFF;
     border: 1px solid #059669;
-    padding: 8px 18px;
+    padding: 8px 6px;
     font-size: 13.5px;
 }
 QPushButton#RunBtn:hover:enabled {
@@ -305,6 +326,11 @@ QPushButton#DangerBtn {
     color: #DC2626;
     border: 1px solid #FCA5A5;
     padding: 8px 14px;
+}
+QPushButton#DangerBtn:disabled, QPushButton#WarnBtn:disabled {
+    background-color: #F1F5F9;
+    color: #64748B;
+    border-color: #E2E8F0;
 }
 QPushButton#DangerBtn:hover:enabled {
     background-color: #FEE2E2;
@@ -383,6 +409,7 @@ QPushButton#SegBtn[active="true"] {
 
 /* ===== 树形课程选择器 ===== */
 QTreeWidget {
+    color: #1E293B;
     background-color: #FFFFFF;
     border: 1px solid #E2E8F0;
     border-radius: 9px;
@@ -400,6 +427,7 @@ QTreeWidget::item:hover {
     background-color: #F1F5F9;
 }
 
+QTreeWidget:disabled { color: #64748B; }
 QTreeWidget::item:selected {
     background-color: #EFF6FF;
     color: #1E3A8A;

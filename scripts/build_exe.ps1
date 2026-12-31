@@ -7,9 +7,12 @@ $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
 $OutputEncoding = [System.Text.UTF8Encoding]::new()
 $root = Split-Path -Parent $PSScriptRoot
+$previousPythonUtf8 = $env:PYTHONUTF8
 
 Push-Location $root
 try {
+    # Decode Python output consistently, including DLL paths under non-ASCII directories.
+    $env:PYTHONUTF8 = "1"
     if (-not $Python) {
         $venvPy = Join-Path $root ".venv\Scripts\python.exe"
         if (Test-Path $venvPy) {
@@ -44,7 +47,6 @@ try {
     Write-Host "Found DLL: $tlsDll"
 
     # Read APP_NAME from version.py via UTF-8 to avoid Windows PowerShell 5.1 ANSI/BOM encoding issues
-    $env:PYTHONUTF8 = "1"
     $appName = (& $Python -c "import sys; sys.stdout.reconfigure(encoding='utf-8'); from version import APP_NAME; print(APP_NAME)").Trim()
     if (-not $appName) { throw "Failed to resolve APP_NAME from version.py" }
 
@@ -75,5 +77,6 @@ try {
     $sizeMb = [math]::Round((Get-Item $exePath).Length / 1MB, 2)
     Write-Host "Build complete: $exePath ($sizeMb MB)"
 } finally {
+    $env:PYTHONUTF8 = $previousPythonUtf8
     Pop-Location
 }
